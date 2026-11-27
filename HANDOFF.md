@@ -1,5 +1,26 @@
 # AI Workflow — Handoff
 
+## 2026-11-27: P0 review defects fixed (patch pending landing)
+
+**State:** patch prepared against `fix/p0-benchmark-verification` at `d37af8d`.
+Reported preflight now retains the admitted image ID; jobs launch those exact bytes without
+rebuilding, and attestation rejects a different image. Self-checks rebuild large workspaces with
+clean-base verification, revoke stamps before validation/build and after failures, and hash all
+reference inputs including `notes.md`. Grading distinguishes completed check/patch failures from
+Docker execution errors. Empty registries and missing non-large workspaces fail, and `all` excludes
+smoke even when `set` is omitted.
+
+**Verified in the scratch clone:** `npm run typecheck` and
+`node --import tsx --test packages/runner/test/problems-*.test.ts` passed. Added regression tests
+use disposable files and injected execution boundaries, without Git or a Docker socket. An
+in-process run of the problem tests plus `container-image.test.ts` passed all 112 cases (0 failed,
+0 skipped); this also confirms individual cases because the isolated runner reports only file
+results in this environment. Root
+`npm test`, `provenance.test.ts`, and live Docker admission were not run in this sandbox. The
+existing Docker admission entry point still needs a Docker-enabled machine; this patch does not
+claim that any tracked fixture has passed live admission. Existing stamps require a fresh check
+because reference hashing now includes leak rules.
+
 ## 2026-11-27: local fixture verification and Docker admission entry points
 
 Prepared on `fix/p0-benchmark-verification` in a scratch clone based on `f7f0015`;

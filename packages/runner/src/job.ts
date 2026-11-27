@@ -21,6 +21,12 @@ import { frameworkLaunch } from "./framework-launch.ts";
 import { attestJob, verifyStaticProvenance, inspectContainerImage } from "./provenance.ts";
 import { onCancellation } from "./cancellation.ts";
 
+/** Use admitted bytes without rebuilding; local development may build a fresh image. */
+export async function prepareJobImage(problemDir: string, problem: string,
+  provenance: import("./types.ts").Provenance | undefined, build: typeof buildImage = buildImage): Promise<string> {
+  return provenance?.problems[problem]?.admittedImageId ?? await build(problemDir, problem);
+}
+
 /** Options for running a single job attempt. */
 export interface JobOptions {
   job: Job;
@@ -125,10 +131,10 @@ export async function runJobAttempt(opts: JobOptions): Promise<JobResult> {
 
   try {
     signal?.throwIfAborted();
-    await buildImage(problemDir, job.problem);
+    const imageId = await prepareJobImage(problemDir, job.problem, opts.provenance);
     signal?.throwIfAborted();
     // Every executor uses the closed-until-attested host broker; task containers need no egress.
-    const ctr = await startContainer(job.problem, jobDir, join(repoRoot, "packages", "server", "dist"), launch.network);
+    const ctr = await startContainer(job.problem, jobDir, join(repoRoot, "packages", "server", "dist"), launch.network, undefined, imageId);
 
     const settleCancellation = onCancellation(signal, async () => {
       if (modelLoopStarted) costReasons.push("cancelled-container-lifecycle");

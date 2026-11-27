@@ -1,9 +1,9 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { checkProblems } from "../src/problems/index.ts";
+import { buildProblems, checkProblems, type ProblemCheckDependencies } from "../src/problems/index.ts";
 import { problemHash, selfCheckIdentity } from "../src/provenance.ts";
 
 /** Hashing can be checked locally without Docker, Git or any child process. */
@@ -26,69 +26,121 @@ test("self-check identity covers inputs while excluding generated evidence", asy
   assert.throws(() => selfCheckIdentity(dir, "aiw-base:latest"), /immutable Docker image ID/);
 });
 
-/** Exercise the real checker, container commands and grader with an offline Docker executable. */
-test("self-check isolates and cleans logs, records stable identity, and revokes failed admission", async (t) => {
+/** Disposable authored files and injectable Docker boundaries; no subprocesses or socket. */
+async function checkerFixture(t: TestContext, large = false) {
   const root = await mkdtemp(join(tmpdir(), "aiw-selfcheck-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const problems = join(root, "problems"), dir = join(problems, "p"), bin = join(root, "bin");
+  const problems = join(root, "problems"), dir = join(problems, "p");
   for (const path of ["workspace", "checks", "reference"]) await mkdir(join(dir, path), { recursive: true });
-  await mkdir(bin);
-  await writeFile(join(dir, "workspace/main.py"), "original\n");
-  await writeFile(join(dir, "checks/check.sh"), "hidden checks\n");
-  await writeFile(join(dir, "reference/solution.patch"), "reference\n");
-  await writeFile(join(dir, "task.json"), JSON.stringify({ id: "p", size: "small", set: "reported", turnLimit: 2 }));
+  await writeFile(join(dir, "workspace/main.py"), "original");
+  await writeFile(join(dir, "checks/check.sh"), "hidden checks");
+  await writeFile(join(dir, "reference/solution.patch"), "reference");
+  await writeFile(join(dir, "task.json"), JSON.stringify({ id: "p", size: large ? "large" : "small", codebase: large ? "base" : undefined, turnLimit: 2 }));
   await writeFile(join(dir, "task.md"), "repair the task");
-  await writeFile(join(dir, "Dockerfile"), "FROM aiw-base:latest\n");
+  await writeFile(join(dir, "Dockerfile"), "FROM aiw-base:latest");
+  await writeFile(join(dir, ".dockerignore"), "*\n!workspace/\n");
   const image = `sha256:${"a".repeat(64)}`;
-  const log = join(root, "commands.jsonl"), state = join(root, "state.json"), fail = join(root, "fail");
-  await writeFile(join(bin, "docker"), `#!${process.execPath}
-const fs = require('node:fs'), path = require('node:path');
-const a = process.argv.slice(2), statePath = ${JSON.stringify(state)};
-const state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath)) : { next: 0, solved: {} };
-fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(a)+'\\n');
-let status = 0;
-if (a[0] === 'image') console.log(JSON.stringify([{ Id: ${JSON.stringify(image)}, RepoDigests: [] }]));
-else if (a[0] === 'inspect') console.log(${JSON.stringify(image)});
-else if (a[0] === 'run') { const id = 'container-'+(++state.next); state.solved[id] = false; console.log(id); }
-else if (a[0] === 'cp' && a[1].endsWith(':/work')) {
-  fs.mkdirSync(a[2], {recursive:true});
-  fs.writeFileSync(path.join(a[2], 'main.py'), state.solved[a[1].split(':')[0]] ? 'solved\\n' : 'original\\n');
-} else if (a[0] === 'exec' && a.at(-1).includes('git apply')) state.solved[a[1]] = true;
-else if (a[0] === 'exec' && a.at(-1).includes('timeout 120')) {
-  console.log('fixture grade'); status = state.solved[a[1]] && !fs.existsSync(${JSON.stringify(fail)}) ? 0 : 1;
+  let next = 0, grades = 0, builds = 0, removals = 0;
+  const outputs: string[] = [];
+  const deps: Partial<ProblemCheckDependencies> = {
+    buildImage: async () => { builds++; return image; },
+    startContainer: async (problem, jobDir, _bundle, _network, _run, imageId) => {
+      assert.equal(imageId, image);
+      outputs.push(jobDir);
+      return { id: `container-${++next}`, problem, jobDir };
+    },
+    inspectContainerImage: async () => image,
+    removeContainer: async () => { removals++; },
+    execFile: async () => ({ stdout: "", stderr: "" }),
+    gradeJob: async (_ctr, problemDir, output, imageId) => {
+      assert.equal(problemDir, dir);
+      assert.equal(imageId, image);
+      assert.ok(relative(dir, output).startsWith(".."));
+      await writeFile(join(output, "check.log"), "fixture grade");
+      await writeFile(join(output, "diff.patch"), "fixture diff");
+      return ++grades % 6 === 1 ? { pass: false, reason: "checks" } : { pass: true };
+    },
+  };
+  const check = () => checkProblems(["p"], problems, deps);
+  const stamp = join(dir, ".selfcheck.json");
+  const seed = () => writeFile(stamp, JSON.stringify({ pass: true, identity: selfCheckIdentity(dir, image) }));
+  const revoked = () => assert.rejects(stat(stamp), { code: "ENOENT" });
+  return { problems, dir, deps, image, check, stamp, seed, revoked, outputs,
+    counts: () => ({ grades, builds, removals }) };
 }
-fs.writeFileSync(statePath, JSON.stringify(state)); process.exitCode = status;
-`, { mode: 0o755 });
-  const beforePATH = process.env.PATH;
-  process.env.PATH = `${bin}:${beforePATH}`;
-  t.after(() => { process.env.PATH = beforePATH; });
-  const beforeHash = problemHash(dir), beforeFiles = await readdir(dir);
-  await checkProblems(["p"], problems);
-  const first = JSON.parse(await readFile(join(dir, ".selfcheck.json"), "utf8"));
-  assert.equal(first.pass, true);
-  assert.deepEqual(first.identity, selfCheckIdentity(dir, image));
-  assert.equal(problemHash(dir), beforeHash);
-  assert.deepEqual((await readdir(dir)).filter((name) => name !== ".selfcheck.json"), beforeFiles);
-  await checkProblems(["p"], problems);
-  const second = JSON.parse(await readFile(join(dir, ".selfcheck.json"), "utf8"));
-  assert.deepEqual(second.identity, first.identity);
-  assert.equal(problemHash(dir), beforeHash);
 
-  // A failed rerun must remove the previous passing evidence and still clean its output directory.
-  await writeFile(fail, "fail checks");
-  await assert.rejects(checkProblems(["p"], problems), /checkProblems failed for: p/);
-  await assert.rejects(stat(join(dir, ".selfcheck.json")), { code: "ENOENT" });
-  assert.equal(problemHash(dir), beforeHash);
-  const commands: string[][] = (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
-  const mounts = commands.flatMap((args) => args.filter((arg) => arg.endsWith(",dst=/out")));
-  assert.ok(mounts.length >= 13);
-  for (const mount of mounts) {
-    const output = mount.slice("type=bind,src=".length, -",dst=/out".length);
-    assert.ok(relative(dir, output).startsWith(".."));
-    await assert.rejects(stat(output), { code: "ENOENT" });
-    assert.ok(commands.some((args) => args[0] === "cp" && args[1] === join(output, "diff.patch")));
-  }
-  const gradingRuns = commands.filter((args) => args[0] === "run" && !args.some((arg) => arg.endsWith(",dst=/out")));
-  assert.ok(gradingRuns.length >= 13);
-  assert.ok(gradingRuns.every((args) => args.includes(image)));
+test("self-check isolates and cleans logs, records stable identity, and revokes failed admission", async (t) => {
+  const f = await checkerFixture(t);
+  const beforeHash = problemHash(f.dir), beforeFiles = await readdir(f.dir);
+  await f.check();
+  const first = JSON.parse(await readFile(f.stamp, "utf8"));
+  assert.equal(first.pass, true);
+  assert.deepEqual(first.identity, selfCheckIdentity(f.dir, f.image));
+  assert.equal(problemHash(f.dir), beforeHash);
+  assert.deepEqual((await readdir(f.dir)).filter((name) => name !== ".selfcheck.json"), beforeFiles);
+  await f.check();
+  const second = JSON.parse(await readFile(f.stamp, "utf8"));
+  assert.deepEqual(second.identity, first.identity);
+  assert.equal(problemHash(f.dir), beforeHash);
+  assert.deepEqual(f.counts(), { grades: 12, builds: 2, removals: 12 });
+  f.deps.gradeJob = async () => ({ pass: true });
+  await assert.rejects(f.check(), /empty diff must fail its checks/);
+  await f.revoked();
+  for (const output of f.outputs) await assert.rejects(stat(output), { code: "ENOENT" });
 });
+
+test("a missing-workspace recheck revokes the old stamp before image construction", async (t) => {
+  const f = await checkerFixture(t);
+  await f.seed();
+  await rm(join(f.dir, "workspace"), { recursive: true });
+  await assert.rejects(f.check(), /workspace directory missing or unreadable/);
+  await f.revoked();
+  assert.equal(f.counts().builds, 0);
+});
+
+test("large admission rebuilds from the clean base and overlay before constructing its image", async (t) => {
+  const f = await checkerFixture(t, true);
+  const base = join(f.problems, "_codebases/base");
+  await mkdir(base, { recursive: true });
+  await mkdir(join(f.dir, "overlay"));
+  await writeFile(join(base, "main.py"), "clean base");
+  await writeFile(join(f.dir, "overlay/main.py"), "overlay");
+  let verifications = 0;
+  f.deps.buildProblems = (ids, root) => buildProblems(ids, root, async (cmd, args) => {
+    assert.equal(cmd, "docker");
+    assert.deepEqual(args.slice(-6), ["python", "-m", "unittest", "discover", "-s", "tests"]);
+    assert.ok(args.includes(`${base}:/work:ro`));
+    verifications++;
+    return { stdout: "", stderr: "Ran 65 tests in 0.1s\nOK\n" };
+  });
+  f.deps.buildImage = async () => {
+    assert.equal(verifications, 1);
+    assert.equal(await readFile(join(f.dir, "workspace/main.py"), "utf8"), "overlay");
+    return f.image;
+  };
+  await f.check();
+  assert.equal(verifications, 1);
+  assert.equal(JSON.parse(await readFile(f.stamp, "utf8")).pass, true);
+});
+
+test("failed clean-base verification revokes admission before constructing a large image", async (t) => {
+  const f = await checkerFixture(t, true);
+  await f.seed();
+  f.deps.buildProblems = (ids, root) => buildProblems(ids, root, async () => ({ stdout: "", stderr: "Ran 0 tests in 0.0s\nOK\n" }));
+  await assert.rejects(f.check(), /zero tests ran/);
+  await f.revoked();
+  assert.equal(f.counts().builds, 0);
+});
+
+for (const failure of ["infra", "patch-failed", "image-drift"] as const) {
+  test(`baseline ${failure} cannot satisfy unsolved admission`, async (t) => {
+    const f = await checkerFixture(t);
+    await f.seed();
+    if (failure === "infra") f.deps.gradeJob = async () => { throw new Error("Docker unavailable"); };
+    if (failure === "patch-failed") f.deps.gradeJob = async () => ({ pass: false, reason: "patch-failed" });
+    if (failure === "image-drift") f.deps.inspectContainerImage = async () => `sha256:${"b".repeat(64)}`;
+    await assert.rejects(f.check(), /checkProblems failed/);
+    await f.revoked();
+    assert.equal(f.counts().removals, 1);
+  });
+}

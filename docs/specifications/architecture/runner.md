@@ -61,7 +61,8 @@ directory names and `run.json`.
 2. **Project cost**: mean cost per (problem, framework, tier) over the valid combined history
    (`experiments/reports/*` and valid runs with matching config) × planned jobs; refuse if above
    budget. No history → no projection, start allowed (framework-runner §6.5).
-3. **Build images** for selected problems if missing (`docker build`), record digests.
+3. **Select images**: admitted jobs use the immutable image ID saved by preflight, without
+   rebuilding. Local development without admission builds and launches the resulting immutable ID.
 4. **Schedule** jobs over `--concurrency` workers.
 
 > **Decided A-15 (2026-10-23, approved):** Default concurrency 2: keeps OpenRouter rate limits and the budget stop

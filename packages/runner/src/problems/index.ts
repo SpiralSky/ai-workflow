@@ -11,8 +11,21 @@ import { loadProblemManifests, assertKnownProblemIds } from "./manifest.ts";
 import { tmpdir } from "node:os";
 import { canonicalJSON } from "@aiw/telemetry";
 import { inspectContainerImage, selfCheckIdentity } from "../provenance.ts";
+import { buildImage, startContainer, removeContainer } from "../container.ts";
+import { gradeJob, type GradingCommand } from "../grade.ts";
 
 const execFile = promisify(_execFile);
+
+/** Injectable execution boundaries; production always uses the real builder and grader. */
+export interface ProblemCheckDependencies {
+  buildProblems: typeof buildProblems;
+  buildImage: typeof buildImage;
+  startContainer: typeof startContainer;
+  removeContainer: typeof removeContainer;
+  inspectContainerImage: typeof inspectContainerImage;
+  gradeJob: typeof gradeJob;
+  execFile: GradingCommand;
+}
 
 /** Reject links along an existing path so copy/delete cannot traverse outside the workspace. */
 async function rejectSymlinkPath(root: string, path: string): Promise<void> {
@@ -83,10 +96,10 @@ export async function applyProblemOverlay(overlayDir: string, workspaceDir: stri
 }
 
 /** Verify the clean base in Docker; infrastructure failures are distinct from fixture failures. */
-async function verifyCodebase(codebaseDir: string): Promise<void> {
+async function verifyCodebase(codebaseDir: string, run: GradingCommand): Promise<void> {
   let output: string;
   try {
-    const result = await execFile("docker", [
+    const result = await run("docker", [
       "run", "--rm", "--pull=never", "-v", `${resolve(codebaseDir)}:/work:ro`,
       "-w", "/work", "-e", "PYTHONDONTWRITEBYTECODE=1", "aiw-base:latest",
       "python", "-m", "unittest", "discover", "-s", "tests",
@@ -161,15 +174,27 @@ async function materializeWorkspace(codebaseDir: string, problemDir: string): Pr
   }
 }
 
+/** Fail before image construction when the fixture workspace is absent or unreadable. */
+async function requireWorkspace(id: string, problemDir: string): Promise<void> {
+  const workspace = join(problemDir, "workspace");
+  try {
+    if (!(await stat(workspace)).isDirectory()) throw new Error("not a directory");
+    await readdir(workspace);
+  } catch (cause) {
+    throw new Error(`problem ${id}: workspace directory missing or unreadable: ${workspace}`, { cause });
+  }
+}
+
 /**
  * Builds problem workspaces for the given problem ids (or all if none given).
  * Creates the workspace directory from the codebase + overlay.
  * @param problemIds - problem ids to build (empty = all)
  * @param problemsDir - path to experiments/problems/
  */
-export async function buildProblems(problemIds: string[], problemsDir: string): Promise<void> {
+export async function buildProblems(problemIds: string[], problemsDir: string, run: GradingCommand = execFile): Promise<void> {
   const manifests = loadProblemManifests(problemsDir);
   assertKnownProblemIds(problemIds, manifests);
+  if (!manifests.length) throw new Error("No problems found in registry");
   const ids = problemIds.length > 0 ? problemIds : manifests.map((task) => task.id);
 
   const verifiedCodebases = new Set<string>();
@@ -186,11 +211,12 @@ export async function buildProblems(problemIds: string[], problemsDir: string): 
       const codebaseDir = join(problemsDir, "_codebases", cb);
 
       if (!verifiedCodebases.has(codebaseDir)) {
-        await verifyCodebase(codebaseDir);
+        await verifyCodebase(codebaseDir, run);
         verifiedCodebases.add(codebaseDir);
       }
       await materializeWorkspace(codebaseDir, problemDir);
     } else {
+      await requireWorkspace(id, problemDir);
       await writeFile(join(problemDir, ".dockerignore"), "*\n!workspace/\n");
     }
 
@@ -204,12 +230,14 @@ export async function buildProblems(problemIds: string[], problemsDir: string): 
  * @param problemIds - problem ids to check (empty = all)
  * @param problemsDir - path to experiments/problems/
  */
-export async function checkProblems(problemIds: string[], problemsDir: string): Promise<void> {
-  const { buildImage, startContainer, removeContainer } = await import("../container.ts");
-  const { gradeJob } = await import("../grade.ts");
+export async function checkProblems(problemIds: string[], problemsDir: string,
+  overrides: Partial<ProblemCheckDependencies> = {}): Promise<void> {
+  const deps: ProblemCheckDependencies = { buildProblems, buildImage, startContainer, removeContainer,
+    inspectContainerImage, gradeJob, execFile, ...overrides };
 
   const manifests = loadProblemManifests(problemsDir);
   assertKnownProblemIds(problemIds, manifests);
+  if (!manifests.length) throw new Error("No problems found in registry");
   const ids = problemIds.length > 0 ? problemIds : manifests.map((task) => task.id);
   const failures: string[] = [];
 
@@ -217,26 +245,21 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
     process.stderr.write(`[problems] checking ${id}...\n`);
     const problemDir = join(problemsDir, id);
 
-    const workspace = join(problemDir, "workspace");
-    try {
-      if (!(await stat(workspace)).isDirectory()) throw new Error("not a directory");
-    } catch (cause) {
-      throw new Error(`problem ${id}: workspace directory missing or unreadable: ${workspace}`, { cause });
-    }
-
-    // Rechecking invalidates previous admission even when the new attempt fails.
+    // Rechecking revokes evidence before workspace validation or any fallible build operation.
     await rm(join(problemDir, ".selfcheck.json"), { force: true });
     const jobDir = await mkdtemp(join(tmpdir(), "aiw-selfcheck-"));
     try {
+      // Every admission rebuilds its workspace, including clean-base verification for large tasks.
+      await deps.buildProblems([id], problemsDir);
+      await requireWorkspace(id, problemDir);
       const checkStart = Date.now();
-
-      // Build image
-      await buildImage(problemDir, id);
+      const imageId = await deps.buildImage(problemDir, id);
 
       let identity: ReturnType<typeof selfCheckIdentity> | undefined;
       /** Pin grading to each observed container image and reject drift during a check. */
       async function observeImage(containerId: string): Promise<string> {
-        const image = await inspectContainerImage(containerId);
+        const image = await deps.inspectContainerImage(containerId);
+        if (image !== imageId) throw new Error(`${id}: container differs from built image`);
         const current = selfCheckIdentity(problemDir, image);
         if (identity && canonicalJSON(identity) !== canonicalJSON(current)) throw new Error(`${id}: self-check inputs or image changed`);
         identity = current;
@@ -244,36 +267,36 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
       }
 
       // Step 2: empty diff — expect fail
-      const ctr2 = await startContainer(id, jobDir, jobDir);
+      const ctr2 = await deps.startContainer(id, jobDir, jobDir, undefined, undefined, imageId);
       try {
-        const emptyResult = await gradeJob(ctr2, problemDir, jobDir, await observeImage(ctr2.id));
-        if (emptyResult.pass) {
-          throw new Error(`${id}: empty diff unexpectedly passed`);
+        const emptyResult = await deps.gradeJob(ctr2, problemDir, jobDir, await observeImage(ctr2.id));
+        if (emptyResult.pass || emptyResult.reason !== "checks") {
+          throw new Error(`${id}: empty diff must fail its checks (got ${emptyResult.reason ?? "pass"})`);
         }
       } finally {
-        await removeContainer(ctr2).catch(() => void 0);
+        await deps.removeContainer(ctr2).catch(() => void 0);
       }
 
       // Step 3: apply solution.patch — expect pass
       const solutionPatch = join(problemDir, "reference", "solution.patch");
       const step3Start = Date.now();
 
-      const ctr3 = await startContainer(id, jobDir, jobDir);
+      const ctr3 = await deps.startContainer(id, jobDir, jobDir, undefined, undefined, imageId);
       try {
-        await execFile("docker", ["cp", solutionPatch, `${ctr3.id}:/tmp/solution.patch`]);
-        await execFile("docker", [
+        await deps.execFile("docker", ["cp", solutionPatch, `${ctr3.id}:/tmp/solution.patch`]);
+        await deps.execFile("docker", [
           "exec",
           ctr3.id,
           "sh",
           "-c",
           "cd /work && git apply --binary /tmp/solution.patch",
         ]);
-        const sol3Result = await gradeJob(ctr3, problemDir, jobDir, await observeImage(ctr3.id));
+        const sol3Result = await deps.gradeJob(ctr3, problemDir, jobDir, await observeImage(ctr3.id));
         if (!sol3Result.pass) {
           throw new Error(`${id}: solution.patch failed to produce a passing grade`);
         }
       } finally {
-        await removeContainer(ctr3).catch(() => void 0);
+        await deps.removeContainer(ctr3).catch(() => void 0);
       }
 
       const step3DurationMs = Date.now() - step3Start;
@@ -285,22 +308,22 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
 
       // Step 4: stability — 4 more runs of solution.patch
       for (let i = 0; i < 4; i++) {
-        const ctrN = await startContainer(id, jobDir, jobDir);
+        const ctrN = await deps.startContainer(id, jobDir, jobDir, undefined, undefined, imageId);
         try {
-          await execFile("docker", ["cp", solutionPatch, `${ctrN.id}:/tmp/solution.patch`]);
-          await execFile("docker", [
+          await deps.execFile("docker", ["cp", solutionPatch, `${ctrN.id}:/tmp/solution.patch`]);
+          await deps.execFile("docker", [
             "exec",
             ctrN.id,
             "sh",
             "-c",
             "cd /work && git apply --binary /tmp/solution.patch",
           ]);
-          const stabResult = await gradeJob(ctrN, problemDir, jobDir, await observeImage(ctrN.id));
+          const stabResult = await deps.gradeJob(ctrN, problemDir, jobDir, await observeImage(ctrN.id));
           if (!stabResult.pass) {
             throw new Error(`${id}: stability run ${i + 2} failed`);
           }
         } finally {
-          await removeContainer(ctrN).catch(() => void 0);
+          await deps.removeContainer(ctrN).catch(() => void 0);
         }
       }
 
@@ -349,9 +372,10 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
 
       process.stderr.write(`[problems] ${id}: PASS (${checkDurationMs}ms)\n`);
     } catch (err: unknown) {
+      await rm(join(problemDir, ".selfcheck.json"), { force: true });
       const e = err as Error;
       process.stderr.write(`[problems] ${id}: FAIL — ${e.message}\n`);
-      failures.push(id);
+      failures.push(`${id}: ${e.message}`);
     } finally {
       await rm(jobDir, { recursive: true, force: true });
     }

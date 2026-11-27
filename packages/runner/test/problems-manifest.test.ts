@@ -76,6 +76,7 @@ test("missing and unreadable task.json fail with the manifest path", async (t) =
 test("build all ignores hidden/support directories and rejects unknown IDs before writing", async (t) => {
   const { root, put } = fixture(t);
   put("small");
+  mkdirSync(join(root, "small", "workspace"));
   mkdirSync(join(root, "_codebases"));
   mkdirSync(join(root, ".hidden"));
   await assert.rejects(buildProblems(["small", "typo"], root), /Unknown problem IDs: typo/);
@@ -145,3 +146,38 @@ for (const args of [
     assert.match(result.stderr, /Unknown problem IDs: __unknown_problem__/);
   });
 }
+
+
+test("empty and support-only registries cannot produce successful builds or checks", async (t) => {
+  const { root } = fixture(t);
+  for (const support of [false, true]) {
+    if (support) {
+      mkdirSync(join(root, "_codebases"));
+      mkdirSync(join(root, ".hidden"));
+      writeFileSync(join(root, "README.md"), "support files");
+    }
+    await assert.rejects(buildProblems([], root), /No problems found/);
+    await assert.rejects(checkProblems([], root), /No problems found/);
+  }
+});
+
+test("non-large builds require a workspace directory before writing build artifacts", async (t) => {
+  const { root, put } = fixture(t);
+  for (const size of ["small", "smoke"]) {
+    put(size, { size });
+    await assert.rejects(buildProblems([size], root), /workspace directory missing or unreadable/);
+    writeFileSync(join(root, size, "workspace"), "not a directory");
+    await assert.rejects(buildProblems([size], root), /workspace directory missing or unreadable/);
+    assert.equal(existsSync(join(root, size, ".dockerignore")), false);
+  }
+});
+
+test("smoke never enters all, including omitted or explicitly reported sets", (t) => {
+  const { root, put } = fixture(t);
+  put("small");
+  put("smoke-default", { size: "smoke" });
+  put("smoke-reported", { size: "smoke", set: "reported" });
+  const available = loadProblemManifests(root);
+  assert.deepEqual(selectProblems("all", available), ["small"]);
+  assert.deepEqual(selectProblems("smoke", available), ["smoke-default", "smoke-reported"]);
+});

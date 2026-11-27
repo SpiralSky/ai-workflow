@@ -90,7 +90,7 @@ export function selectProblems(
 ): string[] {
   switch (selector) {
     case "all":
-      return availableProblems.filter((p) => p.set === "reported").map((p) => p.id);
+      return availableProblems.filter((p) => p.set === "reported" && p.size !== "smoke").map((p) => p.id);
     case "small":
       return availableProblems.filter((p) => p.set === "reported" && p.size === "small").map((p) => p.id);
     case "large":

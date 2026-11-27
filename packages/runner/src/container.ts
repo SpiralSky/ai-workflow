@@ -62,7 +62,7 @@ export async function buildImage(
         typeof digest !== "string" || !/^[^\s@]+@sha256:[a-f0-9]{64}$/.test(digest))) {
     throw new Error("Docker inspection returned a missing or malformed immutable image identity");
   }
-  return repoDigests[0] ?? id;
+  return id;
 }
 
 /**
@@ -72,6 +72,7 @@ export async function buildImage(
  * @param serverBundle - absolute path to the server bundle
  * @param network - optional Docker network name (for orchestrate)
  * @param run - injectable command boundary for offline tests
+ * @param imageId - immutable admitted or freshly built image ID to execute
  * @returns container handle
  */
 export async function startContainer(
@@ -80,8 +81,10 @@ export async function startContainer(
   serverBundle: string,
   network?: string,
   run: DockerImageCommand = (command, args, options) => execFile(command, args, options),
+  imageId?: string,
 ): Promise<Container> {
   const tag = problemImageRef(problem);
+  if (imageId !== undefined && !/^sha256:[a-f0-9]{64}$/.test(imageId)) throw new Error("container requires an immutable image ID");
   const networkArg = network ?? "none";
   // bridge network needs explicit DNS; Docker's embedded DNS doesn't forward to external resolvers
   // on all host configurations (observed: bridge resolves LAN but not internet hostnames).
@@ -96,7 +99,7 @@ export async function startContainer(
     `type=bind,src=${jobDir},dst=/out`,
     "--mount",
     `type=bind,src=${serverBundle},dst=/opt/aiw/bundle,readonly`,
-    tag,
+    imageId ?? tag,
     "sleep",
     "infinity",
   ], { maxBuffer: 10 * 1024 * 1024 });

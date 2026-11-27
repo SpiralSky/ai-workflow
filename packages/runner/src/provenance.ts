@@ -64,7 +64,7 @@ export function problemHash(dir: string): string {
 export function selfCheckIdentity(dir: string, imageId: string) {
   if (!IMAGE.test(imageId)) throw new Error("self-check requires an immutable Docker image ID");
   return { version: 1, problemHash: problemHash(dir), workspaceHash: hashTree(join(dir, "workspace")),
-    checksHash: hashTree(join(dir, "checks")), referenceHash: hashTree(join(dir, "reference/solution.patch")), imageId };
+    checksHash: hashTree(join(dir, "checks")), referenceHash: hashTree(join(dir, "reference")), imageId };
 }
 /** Resolve the locally selected grading environment without rebuilding or pulling an image. */
 export function inspectProblemImage(problem: string): string {
@@ -73,12 +73,13 @@ export function inspectProblemImage(problem: string): string {
   return image;
 }
 /** Require current passing Docker evidence; legacy or incomplete records need a new check. */
-function requireSelfCheck(dir: string, id: string, imageIdentity: (id: string) => string): void {
+export function requireSelfCheck(dir: string, id: string, imageIdentity: (id: string) => string = inspectProblemImage): string {
   try {
     const record = JSON.parse(readFileSync(join(dir, ".selfcheck.json"), "utf8"));
     if (record?.pass !== true || !record.identity) throw new Error("missing passing identity");
     const current = selfCheckIdentity(dir, imageIdentity(id));
     if (canonicalJSON(record.identity) !== canonicalJSON(current)) throw new Error("identity is stale or mismatched");
+    return current.imageId;
   } catch (cause) {
     throw new Error(`problem ${id}: current passing Docker self-check required; run aiw problems check ${id}`, { cause });
   }
@@ -87,10 +88,11 @@ function requireSelfCheck(dir: string, id: string, imageIdentity: (id: string) =
 export function checkBundleFreshness(root: string): void {
   execFileSync(process.execPath, [join(root, "packages/server/build.mjs"), "--check"], { cwd: root, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
 }
-/** Add static fingerprints and explicitly pending runtime observations. Freshness seam is for deterministic fixtures. */
+/** Add static fingerprints and pending runtime observations; injectable boundaries support offline fixtures. */
 export function collectStaticProvenance(root: string, config: RunConfig, base: Omit<Provenance, "frameworks" | "images" | "problems">,
   freshness: (root: string) => void = checkBundleFreshness,
-  imageIdentity: (id: string) => string = inspectProblemImage): Provenance {
+  imageIdentity: (id: string) => string = inspectProblemImage,
+  sourceFingerprint: (root: string) => string = sourceHash): Provenance {
   if (!/^[a-f0-9]{40,64}$/.test(base.commit)) throw new Error("git commit identity is unavailable");
   if (config.branch.timeoutMs !== 120_000 || canonicalJSON(config.branch.limits) !== canonicalJSON(DEFAULT_TRACE_LIMITS)) throw new Error("nondefault branch limits are not yet implemented by the server; refusing misleading provenance");
   freshness(root);
@@ -108,11 +110,11 @@ export function collectStaticProvenance(root: string, config: RunConfig, base: O
     if (!Number.isSafeInteger(task.turnLimit) || task.turnLimit < 1) throw new Error(`missing/invalid turnLimit: ${id}`);
     readFileSync(join(dir, "task.md"));
     if (!lstatSync(join(dir, "workspace")).isDirectory() || !lstatSync(join(dir, "checks")).isDirectory()) throw new Error(`missing workspace/checks: ${id}`);
-    if (admissionRequired) requireSelfCheck(dir, id, imageIdentity);
-    problems[id] = { taskHash: problemHash(dir), turnLimit: task.turnLimit, wallClockMs: task.turnLimit * 180_000 };
+    const admittedImageId = admissionRequired ? requireSelfCheck(dir, id, imageIdentity) : undefined;
+    problems[id] = { ...(admittedImageId ? { admittedImageId } : {}), taskHash: problemHash(dir), turnLimit: task.turnLimit, wallClockMs: task.turnLimit * 180_000 };
   }
   return { ...base, engine: "pending", frameworks: Object.create(null), images: Object.create(null), problems,
-    integrity: { version: 1, sourceHash: sourceHash(root), bundleHash: bundleHash(root), entryHash: hashText(readFileSync(join(root, "packages/server/dist/aiw-server.mjs"))), promptHashes, configHash: hashText(canonicalJSON(config)),
+    integrity: { version: 1, sourceHash: sourceFingerprint(root), bundleHash: bundleHash(root), entryHash: hashText(readFileSync(join(root, "packages/server/dist/aiw-server.mjs"))), promptHashes, configHash: hashText(canonicalJSON(config)),
       runtime: "pending", wallClockEnforced: false } };
 }
 /** Refuse drift between static preflight and a job's first model request. */
@@ -122,7 +124,10 @@ export function verifyStaticProvenance(root: string, config: RunConfig, provenan
   const integrity = provenance.integrity;
   if (!integrity || integrity.version !== 1) throw new Error("run lacks static provenance preflight");
   if (integrity.configHash !== hashText(canonicalJSON(config)) || integrity.sourceHash !== sourceHash(root) || integrity.bundleHash !== bundleHash(root)) throw new Error("source, configuration or mounted bundle changed after provenance preflight");
-  if (provenance.problems[problem]?.taskHash !== problemHash(child(join(root, "experiments/problems"), problem))) throw new Error("problem changed after provenance preflight");
+  const dir = child(join(root, "experiments/problems"), problem);
+  if (provenance.problems[problem]?.taskHash !== problemHash(dir)) throw new Error("problem changed after provenance preflight");
+  const admitted = provenance.problems[problem]?.admittedImageId;
+  if (admitted) requireSelfCheck(dir, problem, () => admitted);
 }
 /** Read the immutable image ID actually used by this container, never a mutable tag. */
 export async function inspectContainerImage(containerId: string): Promise<string> {
@@ -135,6 +140,8 @@ export async function inspectContainerImage(containerId: string): Promise<string
 export function attestJob(provenance: Provenance, config: RunConfig, problem: string, framework: string, image: string, session: MCPSession): void {
   if (!provenance.integrity || !config.problems.includes(problem) || !config.frameworks.includes(framework)) throw new Error("job has no static provenance selection");
   if (!IMAGE.test(image)) throw new Error("job image must be an immutable sha256 ID");
+  const admitted = provenance.problems[problem]?.admittedImageId;
+  if (admitted && admitted !== image) throw new Error("job image differs from admitted image");
   const runtime = session.runtimeProvenance;
   if (!runtime || runtime.version !== 1 || runtime.engine !== "isolated-vm" || runtime.entryHash !== provenance.integrity.entryHash || !runtime.prompts || !Object.keys(runtime.prompts).length) throw new Error("server runtime provenance missing or unexpected engine");
   if (parseFrameworkVariant(framework).variant.hotPaths &&

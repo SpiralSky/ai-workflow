@@ -32,12 +32,16 @@ event), never by splitting the directory name, since variant values may contain 
     "frameworks": { "<framework-id>": { "prompt": "<sha256>", "tools": "<sha256>",
                     "extra": { "executor": "<sha256>", "rerank": "<sha256>", "hotPaths": "<sha256>" } } },
     "images": { "<problem>": "sha256:…" },
-    "problems": { "<problem>": { "taskHash": "…", "turnLimit": 20, "wallClockMs": 3600000 } }
+    "problems": { "<problem>": { "taskHash": "…", "turnLimit": 20, "wallClockMs": 3600000, "admittedImageId": "sha256:…" } }
   },
   "totals": { "jobs": 30, "attempts": 31, "costUsd": 0.41, "pass": 27, "fail": 3 },
   "startedAt": "…", "endedAt": "…"
 }
 ```
+
+`provenance.problems[id].admittedImageId` is present when preflight required Docker admission.
+Jobs execute this immutable ID and runtime `images[id]` must match it. Development runs without
+admission omit this field and record the freshly built image in `images` after observation.
 
 `config.kind` is decided by the runner (runner §2). Combining (runner §8) requires equal `tier`,
 `models`, `temperature`, `secondaryCap`, `branch`; `problems`, `frameworks`, `reps`, `budgetUsd`,

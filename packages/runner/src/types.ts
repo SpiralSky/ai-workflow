@@ -54,7 +54,7 @@ export interface Provenance {
   frameworks: Record<string, { prompt: string; tools: string; extra?: Record<string, string>; observedSettings?: Record<string, unknown> }>;
   images: Record<string, string>;
   inference?: { provider: string; mainModel: string; secondaryModel: string; temperature: number | null; store?: false; stream?: true };
-  problems: Record<string, { taskHash: string; turnLimit: number; wallClockMs: number }>;
+  problems: Record<string, { taskHash: string; turnLimit: number; wallClockMs: number; admittedImageId?: string }>;
 }
 
 /** A single job: one (problem, framework, rep) triple. */

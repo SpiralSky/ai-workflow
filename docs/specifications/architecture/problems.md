@@ -84,17 +84,34 @@ problems/
 Additionally (problems §5.6): checks must finish in < 30 s (measured in step 3; warning at 20 s).
 The result is written to `.selfcheck.json` with a versioned `identity`: `problemHash` (the
 runner's shared task-folder hash), explicit `workspaceHash`, `checksHash`, `referenceHash` for
-`reference/solution.patch`, and the immutable Docker `imageId` observed on the check containers.
+`reference/` (including `solution.patch` and the leak rules in `notes.md`), and the immutable
+Docker `imageId` observed on the check containers.
 Each grade is pinned to that image; changes to inputs or images during the check fail it.
 Timing and the evidence file itself are excluded from identity. `diff.patch` and `check.log`
 go to a disposable host directory outside the problem folder and are removed after the check,
-including on failure. Starting a recheck removes previous evidence.
+including on failure. Starting a recheck removes previous evidence before workspace validation
+or rebuilding, so a missing workspace or a failed build cannot retain admission. Large problems
+always run clean-base verification and materialize their workspace before image construction.
 
 `collectStaticProvenance` requires a passing, matching identity for every selected problem when
 `config.kind !== "dev"` or any selected task has `set: "reported"` (including an omitted set).
 It compares fixture hashes and the locally tagged problem image's immutable ID, failing closed
 for missing images or unavailable Docker. Pure local dev/smoke selections remain available before
-admission. Legacy stamps require a fresh Docker self-check.
+admission. Legacy stamps require a fresh Docker self-check. Preflight saves the admitted image
+ID in `provenance.problems[id].admittedImageId`; admitted jobs launch that ID without rebuilding,
+and runtime attestation rejects any other image. The first-model-request gate revalidates the
+self-check against the saved image and current inputs, including the leak rules. Grading replays
+patches on the observed immutable ID.
+
+The grader distinguishes an expected check failure (exit 1 with a completion marker emitted by
+the in-container wrapper) from Docker/host execution errors, missing commands, signals, and timeouts.
+Only a `checks` rejection satisfies the unmodified-workspace admission step; a patch replay failure
+or an infrastructure exception cannot establish an unsolved baseline. Patch rejections likewise
+require an in-container completion marker. Infrastructure exceptions propagate and revoke admission.
+
+An empty registry (including one containing only support directories) fails build/check. Non-large
+builds require an existing readable workspace directory. `all` always excludes smoke problems,
+including manifests whose omitted `set` defaults to `reported`.
 
 ---
 

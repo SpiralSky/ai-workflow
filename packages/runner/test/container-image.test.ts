@@ -25,9 +25,9 @@ test('local build uses immutable configuration ID when RepoDigests is empty', as
     ['image', 'inspect', 'aiw-problem:smoke']]);
 });
 
-test('registry-backed image retains repository manifest digest', async () => {
+test('registry-backed image uses the same configuration ID as container inspection', async () => {
   const { run } = fakeDocker(JSON.stringify([{ Id: id, RepoDigests: [digest] }]));
-  assert.equal(await buildImage('/fixture', 'smoke', run), digest);
+  assert.equal(await buildImage('/fixture', 'smoke', run), id);
 });
 
 for (const [name, value] of Object.entries({
