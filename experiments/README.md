@@ -43,5 +43,18 @@ process or machine shutdown during the rename sequence may leave the previous wo
 `.workspace-build-*/previous` for recovery. Builds do not run the Docker self-check or build
 individual problem images; use `problems check` for admission.
 
+`problems check` builds each selected problem image and uses disposable host output directories
+for `diff.patch` and `check.log`, removing them on success or failure. It records a versioned
+`.selfcheck.json` identity containing the problem hash, explicit workspace/check/reference hashes,
+and the immutable Docker image ID observed on the check containers. Grading uses that same image ID.
+Repeated checks leave the task hash unchanged; a failed recheck removes previous passing evidence.
+
+Evaluation requires current passing evidence for every selected problem when `kind` is `pilot` or
+`full`, or any selected problem belongs to `set: "reported"` (the default when omitted).
+Preflight compares the identity against the current fixture and locally tagged problem image;
+missing, legacy, malformed, failed or stale records require `npx aiw problems check <id>` again.
+Local `kind: "dev"` runs selecting only `set: "dev"` fixtures, including smoke tasks, can run before
+admission without checking Docker evidence. Self-checks need Docker access and no provider account.
+
 Modes: `baseline`, `branch-only`, `orchestrate`; `compare` runs all three. Measured runs use
 `gpt-6-luna` on OpenAI Flex with a per-run `--budget` (framework-runner §4.1, §6.5).

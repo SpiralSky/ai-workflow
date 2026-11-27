@@ -82,8 +82,19 @@ problems/
 | 5 | `notes.md` front-matter lists `fixWords: [...]`; `task.md` must contain none (case-insensitive, word boundaries) |
 
 Additionally (problems §5.6): checks must finish in < 30 s (measured in step 3; warning at 20 s).
-The result, with the task hash, is written to `.selfcheck.json`; `aiw eval` refuses problems whose
-stamp is missing, failing, or for a different hash.
+The result is written to `.selfcheck.json` with a versioned `identity`: `problemHash` (the
+runner's shared task-folder hash), explicit `workspaceHash`, `checksHash`, `referenceHash` for
+`reference/solution.patch`, and the immutable Docker `imageId` observed on the check containers.
+Each grade is pinned to that image; changes to inputs or images during the check fail it.
+Timing and the evidence file itself are excluded from identity. `diff.patch` and `check.log`
+go to a disposable host directory outside the problem folder and are removed after the check,
+including on failure. Starting a recheck removes previous evidence.
+
+`collectStaticProvenance` requires a passing, matching identity for every selected problem when
+`config.kind !== "dev"` or any selected task has `set: "reported"` (including an omitted set).
+It compares fixture hashes and the locally tagged problem image's immutable ID, failing closed
+for missing images or unavailable Docker. Pure local dev/smoke selections remain available before
+admission. Legacy stamps require a fresh Docker self-check.
 
 ---
 

@@ -2,6 +2,35 @@
 
 > **To resume**: read this file, then see the [Roadmap](README.md#roadmap) in the main README for pending work.
 
+## 2026-11-27: self-check isolation and reported admission (patch awaiting verification)
+
+`checkProblems` now keeps grader outputs in a temporary host directory outside the fixture and
+cleans it on success/failure. It reuses `problemHash`, records explicit workspace/check/reference
+hashes plus the observed immutable Docker image ID, pins grading to that image, and rejects input
+or image drift during checking. A recheck revokes earlier evidence before starting.
+
+`collectStaticProvenance` requires current passing evidence for all selected tasks in pilot/full
+runs or any selection containing a reported task (including omitted `set`). Pure dev/smoke
+selections remain usable before admission. Existing `.selfcheck.json` files use the old identity
+and must be regenerated with `npx aiw problems check <id>`. Preflight inspects the locally tagged
+problem image without rebuilding or pulling it; Docker access is needed for reported admission.
+
+Verification in the scratch session:
+- **Passed:** `npm run typecheck`; direct identity regression (no child processes);
+  patch whitespace validation.
+- **Blocked:** requested `node --import tsx --test packages/runner/test/problems-*.test.ts
+  packages/runner/test/provenance.test.ts`. The test launcher exits 1 for the self-check and
+  provenance files. Direct diagnosis confirms `spawnSync git EPERM` in the existing provenance
+  fixture. Node child processes also return empty stdout despite exit 0 (even for `console.log`),
+  so the new Docker stub cannot supply its image inspection JSON in this sandbox. Passing file
+  wrappers in the requested command therefore do not establish that their tests executed.
+- **Not run:** root `npm test` (explicitly excluded), live Docker admission or paid evaluations.
+
+The landing environment must run both requested commands with working subprocess support before
+accepting this patch. Tests cover isolated/cleaned output paths, repeated identity stability,
+failed recheck revocation, reported/dev/smoke admission, malformed/legacy evidence, fixture drift,
+and unavailable/changed Docker images. This patch does not admit any real fixtures.
+
 ## 2026-11-27: clean-base verification and disposable workspace builds
 
 `buildProblems` now verifies each distinct selected clean codebase once per call using

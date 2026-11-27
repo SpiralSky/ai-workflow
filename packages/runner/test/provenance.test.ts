@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { DEFAULT_BRANCH_CONFIG, gitProvenance } from "../src/config.ts";
-import { collectStaticProvenance, verifyStaticProvenance, hashText, hashTree, problemHash, attestJob, assertCompleteProvenance, inspectContainerImage } from "../src/provenance.ts";
+import { collectStaticProvenance, verifyStaticProvenance, hashText, hashTree, problemHash, attestJob, assertCompleteProvenance, inspectContainerImage, selfCheckIdentity } from "../src/provenance.ts";
 import { gradeJob } from "../src/grade.ts";
 import type { RunConfig, Provenance } from "../src/types.ts";
 import type { MCPSession } from "../src/mcp.ts";
@@ -22,7 +22,7 @@ function fixture(t: TestContext) {
   put("packages/server/src/index.ts", "source"); put("packages/server/dist/aiw-server.mjs", "bundle");
   put("packages/server/dist/node_modules/native/prebuild.node", "native bytes");
   for (const name of ["base", "branch-only", "branch-tool", "do-tool", "executor", "orchestrate", "rerank", "resolve-tool"]) put(`packages/server/dist/prompts/${name}.md`, `prompt-${name}`);
-  put("experiments/problems/p/task.json", JSON.stringify({ turnLimit: 2 }));
+  put("experiments/problems/p/task.json", JSON.stringify({ turnLimit: 2, set: "dev" }));
   put("experiments/problems/p/task.md", "task prompt");
   put("experiments/problems/p/workspace/main.py", "source");
   put("experiments/problems/p/checks/check.sh", "hidden-check-contents");
@@ -218,4 +218,70 @@ test("enabled hot paths require the observed reviewed prompt-set fingerprint bef
       assert.equal(p.frameworks["orchestrate[hotPaths]"].extra!["hot-paths"], p.integrity!.promptHashes["hot-paths"]);
     } else assert.throws(() => attestJob(p, config, "p", "orchestrate[hotPaths]", image, actual), /hot-path prompt fingerprint/);
   }
+});
+
+for (const kind of ["dev", "pilot", "full"] as const) {
+  for (const set of ["dev", "reported"] as const) {
+    test(`self-check admission for ${kind} run selecting ${set} fixture`, (t) => {
+      const { root, put, config, base } = fixture(t);
+      const dir = join(root, "experiments/problems/p");
+      config.kind = kind;
+      put("experiments/problems/p/task.json", JSON.stringify({ turnLimit: 2, set }));
+      put("experiments/problems/p/reference/solution.patch", "reference");
+      const collect = () => collectStaticProvenance(root, config, base, () => {}, () => image);
+      if (kind === "dev" && set === "dev") {
+        assert.doesNotThrow(collect);
+        put("experiments/problems/p/.selfcheck.json", "malformed");
+        assert.doesNotThrow(collect);
+      } else {
+        assert.throws(collect, /passing Docker self-check required/);
+        for (const record of ["malformed", "null", JSON.stringify({ pass: true, taskHash: digest }),
+          JSON.stringify({ pass: false, identity: selfCheckIdentity(dir, image) })]) {
+          put("experiments/problems/p/.selfcheck.json", record);
+          assert.throws(collect, /passing Docker self-check required/);
+        }
+      }
+      put("experiments/problems/p/.selfcheck.json", JSON.stringify({ pass: true, identity: selfCheckIdentity(dir, image) }));
+      assert.doesNotThrow(collect);
+    });
+  }
+}
+
+for (const path of ["workspace/main.py", "checks/check.sh", "reference/solution.patch", "Dockerfile", "task.md"]) {
+  test(`reported admission rejects drift in ${path}`, (t) => {
+    const { root, put, config, base } = fixture(t);
+    config.kind = "pilot";
+    const dir = join(root, "experiments/problems/p");
+    put("experiments/problems/p/reference/solution.patch", "reference");
+    put("experiments/problems/p/.selfcheck.json", JSON.stringify({ pass: true, identity: selfCheckIdentity(dir, image) }));
+    put(`experiments/problems/p/${path}`, "changed");
+    assert.throws(() => collectStaticProvenance(root, config, base, () => {}, () => image), /passing Docker self-check required/);
+  });
+}
+
+test("reported admission rejects changed or unavailable Docker environments", (t) => {
+  const { root, put, config, base } = fixture(t);
+  config.kind = "pilot";
+  const dir = join(root, "experiments/problems/p");
+  put("experiments/problems/p/reference/solution.patch", "reference");
+  put("experiments/problems/p/.selfcheck.json", JSON.stringify({ pass: true, identity: selfCheckIdentity(dir, image) }));
+  for (const resolve of [() => `sha256:${"b".repeat(64)}`, () => "mutable:tag", () => { throw new Error("Docker unavailable"); }]) {
+    assert.throws(() => collectStaticProvenance(root, config, base, () => {}, resolve), /passing Docker self-check required/);
+  }
+});
+
+test("local smoke development never inspects Docker before admission", (t) => {
+  const { root, put, config, base } = fixture(t);
+  put("experiments/problems/p/task.json", JSON.stringify({ turnLimit: 2, size: "smoke", set: "dev" }));
+  assert.doesNotThrow(() => collectStaticProvenance(root, config, base, () => {}, () => { throw new Error("must not inspect Docker"); }));
+});
+
+test("selecting a reported problem requires admission for the entire dev run", (t) => {
+  const { root, put, config, base } = fixture(t);
+  put("experiments/problems/q/task.json", JSON.stringify({ turnLimit: 2, set: "reported" }));
+  put("experiments/problems/q/task.md", "reported task");
+  put("experiments/problems/q/workspace/main.py", "source");
+  put("experiments/problems/q/checks/check.sh", "checks");
+  config.problems.push("q");
+  assert.throws(() => collectStaticProvenance(root, config, base, () => {}, () => image), /problem p: current passing Docker self-check required/);
 });

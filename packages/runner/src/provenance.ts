@@ -6,6 +6,7 @@ import { readFileSync, readdirSync, lstatSync } from "node:fs";
 import { join, resolve, relative, isAbsolute, sep } from "node:path";
 import { hotPathCatalogFingerprint, HOT_PATH_PROMPT_KEY, parseFrameworkVariant, DEFAULT_TRACE_LIMITS } from "@aiw/core";
 import { canonicalJSON } from "@aiw/telemetry";
+import { problemImageRef } from "./container.ts";
 import { gitProvenance } from "./config.ts";
 import type { MCPSession } from "./mcp.ts";
 import type { Provenance, RunConfig } from "./types.ts";
@@ -59,13 +60,37 @@ export function bundleHash(root: string): string { return hashTree(join(root, "p
 export function problemHash(dir: string): string {
   return hashTree(dir, (p) => p === "reference" || p === ".selfcheck.json" || p === ".dockerignore" || p.split("/").includes("__pycache__") || p.endsWith(".pyc"));
 }
+/** Versioned Docker self-check inputs; bookkeeping and timing never enter this identity. */
+export function selfCheckIdentity(dir: string, imageId: string) {
+  if (!IMAGE.test(imageId)) throw new Error("self-check requires an immutable Docker image ID");
+  return { version: 1, problemHash: problemHash(dir), workspaceHash: hashTree(join(dir, "workspace")),
+    checksHash: hashTree(join(dir, "checks")), referenceHash: hashTree(join(dir, "reference/solution.patch")), imageId };
+}
+/** Resolve the locally selected grading environment without rebuilding or pulling an image. */
+export function inspectProblemImage(problem: string): string {
+  const image = execFileSync("docker", ["image", "inspect", "--format", "{{.Id}}", problemImageRef(problem)], { encoding: "utf8" }).trim();
+  if (!IMAGE.test(image)) throw new Error("problem image did not report an immutable Docker image ID");
+  return image;
+}
+/** Require current passing Docker evidence; legacy or incomplete records need a new check. */
+function requireSelfCheck(dir: string, id: string, imageIdentity: (id: string) => string): void {
+  try {
+    const record = JSON.parse(readFileSync(join(dir, ".selfcheck.json"), "utf8"));
+    if (record?.pass !== true || !record.identity) throw new Error("missing passing identity");
+    const current = selfCheckIdentity(dir, imageIdentity(id));
+    if (canonicalJSON(record.identity) !== canonicalJSON(current)) throw new Error("identity is stale or mismatched");
+  } catch (cause) {
+    throw new Error(`problem ${id}: current passing Docker self-check required; run aiw problems check ${id}`, { cause });
+  }
+}
 /** Require the packaged portable artifact to match source before any evaluation may start. */
 export function checkBundleFreshness(root: string): void {
   execFileSync(process.execPath, [join(root, "packages/server/build.mjs"), "--check"], { cwd: root, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
 }
 /** Add static fingerprints and explicitly pending runtime observations. Freshness seam is for deterministic fixtures. */
 export function collectStaticProvenance(root: string, config: RunConfig, base: Omit<Provenance, "frameworks" | "images" | "problems">,
-  freshness: (root: string) => void = checkBundleFreshness): Provenance {
+  freshness: (root: string) => void = checkBundleFreshness,
+  imageIdentity: (id: string) => string = inspectProblemImage): Provenance {
   if (!/^[a-f0-9]{40,64}$/.test(base.commit)) throw new Error("git commit identity is unavailable");
   if (config.branch.timeoutMs !== 120_000 || canonicalJSON(config.branch.limits) !== canonicalJSON(DEFAULT_TRACE_LIMITS)) throw new Error("nondefault branch limits are not yet implemented by the server; refusing misleading provenance");
   freshness(root);
@@ -75,12 +100,15 @@ export function collectStaticProvenance(root: string, config: RunConfig, base: O
   promptHashes[HOT_PATH_PROMPT_KEY] = hotPathCatalogFingerprint();
   if (promptHashes.base !== base.basePrompt) throw new Error("host and bundled base prompts differ");
   const problems: Provenance["problems"] = Object.create(null);
-  for (const id of config.problems) {
-    const dir = child(join(root, "experiments/problems"), id);
-    const task = JSON.parse(readFileSync(join(dir, "task.json"), "utf8"));
+  const selected = config.problems.map((id) => ({ id, dir: child(join(root, "experiments/problems"), id) }));
+  const tasks = selected.map(({ dir }) => JSON.parse(readFileSync(join(dir, "task.json"), "utf8")));
+  const admissionRequired = config.kind !== "dev" || tasks.some((task) => (task.set ?? "reported") === "reported");
+  for (const [index, { id, dir }] of selected.entries()) {
+    const task = tasks[index];
     if (!Number.isSafeInteger(task.turnLimit) || task.turnLimit < 1) throw new Error(`missing/invalid turnLimit: ${id}`);
     readFileSync(join(dir, "task.md"));
     if (!lstatSync(join(dir, "workspace")).isDirectory() || !lstatSync(join(dir, "checks")).isDirectory()) throw new Error(`missing workspace/checks: ${id}`);
+    if (admissionRequired) requireSelfCheck(dir, id, imageIdentity);
     problems[id] = { taskHash: problemHash(dir), turnLimit: task.turnLimit, wallClockMs: task.turnLimit * 180_000 };
   }
   return { ...base, engine: "pending", frameworks: Object.create(null), images: Object.create(null), problems,

@@ -8,7 +8,9 @@ import { promisify } from "node:util";
 import { readdir, readFile, rm, stat, writeFile, lstat, cp, mkdtemp, rename } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute, sep } from "node:path";
 import { loadProblemManifests, assertKnownProblemIds } from "./manifest.ts";
-import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import { canonicalJSON } from "@aiw/telemetry";
+import { inspectContainerImage, selfCheckIdentity } from "../provenance.ts";
 
 const execFile = promisify(_execFile);
 
@@ -197,39 +199,6 @@ export async function buildProblems(problemIds: string[], problemsDir: string): 
 }
 
 /**
- * Computes sha256 over sorted file list + contents of the task folder,
- * excluding reference/ and .selfcheck.json.
- */
-async function hashTaskFolder(problemDir: string): Promise<string> {
-  const hash = createHash("sha256");
-
-  async function addDir(dir: string, prefix: string): Promise<void> {
-    let entries: string[];
-    try {
-      entries = (await readdir(dir)).sort();
-    } catch {
-      return;
-    }
-    for (const name of entries) {
-      if (name === "reference" && prefix === "") continue;
-      if (name === ".selfcheck.json" && prefix === "") continue;
-      const fullPath = join(dir, name);
-      const s = await stat(fullPath);
-      const relPath = prefix ? `${prefix}/${name}` : name;
-      if (s.isDirectory()) {
-        await addDir(fullPath, relPath);
-      } else {
-        hash.update(relPath);
-        hash.update(await readFile(fullPath));
-      }
-    }
-  }
-
-  await addDir(problemDir, "");
-  return hash.digest("hex");
-}
-
-/**
  * Runs the self-check for the given problem ids (or all if none given).
  * Validates that the empty-diff case fails and the reference solution passes.
  * @param problemIds - problem ids to check (empty = all)
@@ -255,16 +224,29 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
       throw new Error(`problem ${id}: workspace directory missing or unreadable: ${workspace}`, { cause });
     }
 
+    // Rechecking invalidates previous admission even when the new attempt fails.
+    await rm(join(problemDir, ".selfcheck.json"), { force: true });
+    const jobDir = await mkdtemp(join(tmpdir(), "aiw-selfcheck-"));
     try {
       const checkStart = Date.now();
 
       // Build image
       await buildImage(problemDir, id);
 
+      let identity: ReturnType<typeof selfCheckIdentity> | undefined;
+      /** Pin grading to each observed container image and reject drift during a check. */
+      async function observeImage(containerId: string): Promise<string> {
+        const image = await inspectContainerImage(containerId);
+        const current = selfCheckIdentity(problemDir, image);
+        if (identity && canonicalJSON(identity) !== canonicalJSON(current)) throw new Error(`${id}: self-check inputs or image changed`);
+        identity = current;
+        return image;
+      }
+
       // Step 2: empty diff — expect fail
-      const ctr2 = await startContainer(id, problemDir, problemDir);
+      const ctr2 = await startContainer(id, jobDir, jobDir);
       try {
-        const emptyResult = await gradeJob(ctr2, problemDir, problemDir);
+        const emptyResult = await gradeJob(ctr2, problemDir, jobDir, await observeImage(ctr2.id));
         if (emptyResult.pass) {
           throw new Error(`${id}: empty diff unexpectedly passed`);
         }
@@ -276,7 +258,7 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
       const solutionPatch = join(problemDir, "reference", "solution.patch");
       const step3Start = Date.now();
 
-      const ctr3 = await startContainer(id, problemDir, problemDir);
+      const ctr3 = await startContainer(id, jobDir, jobDir);
       try {
         await execFile("docker", ["cp", solutionPatch, `${ctr3.id}:/tmp/solution.patch`]);
         await execFile("docker", [
@@ -286,7 +268,7 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
           "-c",
           "cd /work && git apply --binary /tmp/solution.patch",
         ]);
-        const sol3Result = await gradeJob(ctr3, problemDir, problemDir);
+        const sol3Result = await gradeJob(ctr3, problemDir, jobDir, await observeImage(ctr3.id));
         if (!sol3Result.pass) {
           throw new Error(`${id}: solution.patch failed to produce a passing grade`);
         }
@@ -303,7 +285,7 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
 
       // Step 4: stability — 4 more runs of solution.patch
       for (let i = 0; i < 4; i++) {
-        const ctrN = await startContainer(id, problemDir, problemDir);
+        const ctrN = await startContainer(id, jobDir, jobDir);
         try {
           await execFile("docker", ["cp", solutionPatch, `${ctrN.id}:/tmp/solution.patch`]);
           await execFile("docker", [
@@ -313,7 +295,7 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
             "-c",
             "cd /work && git apply --binary /tmp/solution.patch",
           ]);
-          const stabResult = await gradeJob(ctrN, problemDir, problemDir);
+          const stabResult = await gradeJob(ctrN, problemDir, jobDir, await observeImage(ctrN.id));
           if (!stabResult.pass) {
             throw new Error(`${id}: stability run ${i + 2} failed`);
           }
@@ -353,11 +335,13 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
 
       // Step 6: Write .selfcheck.json
       const checkDurationMs = Date.now() - checkStart;
-      const taskHash = await hashTaskFolder(problemDir);
+      if (!identity || canonicalJSON(identity) !== canonicalJSON(selfCheckIdentity(problemDir, identity.imageId))) {
+        throw new Error(`${id}: self-check inputs changed before recording admission`);
+      }
       await writeFile(
         join(problemDir, ".selfcheck.json"),
         JSON.stringify(
-          { pass: true, taskHash, checkedAt: new Date().toISOString(), checkDurationMs },
+          { pass: true, identity, checkedAt: new Date().toISOString(), checkDurationMs },
           null,
           2,
         ),
@@ -368,6 +352,8 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
       const e = err as Error;
       process.stderr.write(`[problems] ${id}: FAIL — ${e.message}\n`);
       failures.push(id);
+    } finally {
+      await rm(jobDir, { recursive: true, force: true });
     }
   }
 
