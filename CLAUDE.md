@@ -38,9 +38,47 @@ API-equivalent for plan usage), with the price-table version.
 - Use plain `//` comments for implementation notes inside function bodies.
 
 ## Commit practices
-- Run `npm test` and `npm run typecheck` (repo root) before committing package changes.
+- Worker checks before committing package changes: run `npm run typecheck` at the repo root
+  plus affected workspace or file tests. Use the targeted commands below; a worker does not
+  need root `npm test` for an isolated change.
+- Pre-merge gate: run root `npm test` and `npm run typecheck` on the integrated change.
+  Report passed, failed and skipped tests separately; a missing Python venv is missing coverage.
 - One logical change per commit.
 - Message format: `fix(issue-NN): ...` for issue work; `feat:`, `docs:`, `refactor:` otherwise.
 - Never commit experiment run outputs (`experiments/runs/`).
 - Commit framework changes before starting an eval run, so results map to a known state.
 - Issue files: mark closed issues DONE with a date, then delete the file on the next commit that touches issues.
+
+## Targeted test commands
+
+From the repository root after `npm ci` (Node >=22.13):
+
+- `npm run test:runner`, `test:core`, `test:tools`, `test:server`, `test:llm`,
+  `test:telemetry`, or `test:viewer` runs that workspace's complete package suite.
+- `npm run test:files -- packages/runner/test/config.test.ts` runs just the named
+  file; supply multiple root-relative paths for related cases. Put Node test options
+  before the paths, e.g. `npm run test:files -- --test-name-pattern='unknown' packages/runner/test/config.test.ts`.
+  Use this command for file selection: workspace `test` scripts already include their full glob.
+- `npm run test:fast` is a small smoke set: telemetry, pricing, framework variant parsing,
+  registry, references and rendering. It requires no Docker, Python venv, packaged server
+  or provider credentials. It supplements affected tests; it does not cover all workspaces.
+- Core normally uses QuickJS. `npm run test:ivm` repeats the core suite using isolated-vm
+  and requires its native dependency plus the Node snapshot setting in that script.
+- Python-sidecar tests discover `AIW_VENV`, `packages/tools/.venv`, then `/opt/aiw/venv`.
+  Many tools tests skip without one; server packaged-readiness and lifecycle tests require
+  one and fail when it is absent. To create the local environment, run
+  `npm run setup:venv --workspace @aiw/tools` (Python 3.12 and dependency downloads required;
+  this replaces that workspace's existing `.venv`). Do not count skipped cases as verified.
+- Server integration tests also launch `packages/server/dist/aiw-server.mjs` and check
+  packaged resources against source. After changing server/core/tools runtime inputs,
+  run `npm run build --workspace @aiw/server` before `npm run test:server`; include source
+  and packaged checks. Package tests do not automatically rebuild dist.
+- Benchmark Python fixtures are outside package test discovery: use `npm run check:fixtures`
+  for local L1–L5 checks and `npm run check:admission` on a Docker-enabled machine for
+  admission (see `experiments/README.md#fixture-verification`).
+
+Avoid stacking full workspace runs with the same file tests when the workspace run already
+covers them. Root `npm test` includes all seven workspace suites; `test:fast` intentionally
+overlaps a small subset and need not be repeated immediately before that gate. Timeout,
+abort and process-lifecycle tests deliberately wait or kill children; keep them in affected
+workspace/pre-merge checks, rather than expanding the smoke set with them.

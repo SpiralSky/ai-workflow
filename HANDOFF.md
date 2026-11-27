@@ -1,5 +1,58 @@
 # AI Workflow — Handoff
 
+## 2026-11-27: targeted package test entry points and audit
+
+Prepared in a scratch clone of `fix/p0-benchmark-verification` based on `d37af8d`;
+provided as a patch for Steward landing, with no commit, push, merge or tag.
+
+- Root `test:runner`, `test:core`, `test:tools`, `test:server`, `test:llm`,
+  `test:telemetry` and `test:viewer` dispatch only the named workspace's existing suite.
+  `test:files -- <root-relative paths>` selects files without the workspace's full glob.
+  `test:fast` selects six files covering telemetry, pricing, variants, registry, refs and
+  rendering; it needs no Python venv, Docker, packaged dist or provider credentials.
+- `CLAUDE.md` now requires workers to run typecheck plus affected workspace/file checks,
+  and reserves root `npm test` plus typecheck for the integrated pre-merge gate. The fast
+  smoke set supplements affected checks and is not a replacement for them.
+
+Audit findings (static inspection, not full-suite timings):
+- All seven workspace scripts select `test/*.test.ts`; no pretest/posttest hook or
+  automatic full-suite/build trigger was found. Root `npm test` expands all workspaces.
+  Running root, workspace and the same files in succession repeats coverage.
+- Core `test:ivm` repeats the full core suite under isolated-vm; use it for native engine
+  changes or the relevant integration gate, rather than every unrelated worker change.
+- Server bundle tests invoke `build.mjs --check`, and variant/telemetry/lifecycle tests
+  exercise packaged dist as well as source. Packaged readiness copies dist and starts a
+  native tier-L server (60-second timeout). Source checks alone can miss stale dist;
+  rebuild with `npm run build --workspace @aiw/server` when runtime inputs change.
+- Tools' `pyfixture.ts` finds `AIW_VENV`, the tools workspace `.venv`, or `/opt/aiw/venv`.
+  Many tools cases skip without it; server readiness and lifecycle tests require it.
+  Preserve this distinction when reporting green suites. No venv setup was needed here.
+- Tools `s.test.ts`, `sidecar.test.ts`, `l-test.test.ts`, core `run.test.ts` and server
+  `sidecar-lifecycle.test.ts` deliberately exercise waits, cancellation and process
+  cleanup. Their sleeping fixtures are bounded/interrupted; nominal 30/60-second sleeps
+  are not measured suite durations. The historical server SIGTERM flake remains an
+  existing observation, not a newly reproduced failure.
+- Python benchmark fixtures remain outside package tests/typecheck and have their own
+  local fixture and Docker admission commands from the preceding step.
+
+Verification:
+- **Passed:** `npm run typecheck`; `npm run test:fast`, `npm run test:files --
+  packages/runner/test/config.test.ts`, and `npm run test:telemetry` exit successfully.
+  In this sandbox the isolated test runner reports file wrappers rather than individual
+  assertions, so those exits alone are not asserted as complete test coverage.
+- **Passed:** `npm run test:files -- --experimental-test-isolation=none` with the six
+  fast files plus `packages/runner/test/config.test.ts`: **108 tests, 108 passed,
+  0 failed, 0 skipped**, approximately **0.9 seconds** reported by Node. This verifies
+  the selected assertions in-process without changing the portable default scripts.
+- **Not run:** root `npm test` (explicitly excluded), remaining workspace suites,
+  server build, Python fixtures or Docker admission; no package source/test files changed.
+  Dependencies were copied into the scratch clone from the existing checkout; no network
+  install or lockfile change was required. Node 22.22.2 / npm 10.9.7 were used.
+
+Only package scripts and their test guidance/current handoff changed. Broader onboarding,
+restrictive-rule cleanup, modes, worktrees, pending reviews and PR actions remain outside
+this assigned step. Landing must apply the patch and commit; no shared-checkout edits occurred.
+
 ## 2026-11-27: L2–L5 grading checks tightened
 
 Prepared on `fix/p0-benchmark-verification` after the independent PR #5 fixture review.

@@ -1,1 +1,33 @@
-{"name":"aiw","private":true,"type":"module","workspaces":["packages/*","plugins/*"],"engines":{"node":">=22.13"},"scripts":{"test":"npm test --workspaces --if-present","typecheck":"tsc -p tsconfig.json && npm run typecheck --workspaces --if-present","test:ivm":"npm run test:ivm --workspace @aiw/core","check:fixtures":"python3.12 scripts/check-fixtures-local.py","check:admission":"bash scripts/check-docker-admission.sh"},"devDependencies":{"@types/node":"^26.6.4","tsx":"^4.23.15","typescript":"^7.0.2"}}
+{
+  "name": "aiw",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "plugins/*"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "npm test --workspaces --if-present",
+    "typecheck": "tsc -p tsconfig.json && npm run typecheck --workspaces --if-present",
+    "test:ivm": "npm run test:ivm --workspace @aiw/core",
+    "check:fixtures": "python3.12 scripts/check-fixtures-local.py",
+    "check:admission": "bash scripts/check-docker-admission.sh",
+    "test:runner": "npm test --workspace @aiw/runner",
+    "test:core": "npm test --workspace @aiw/core",
+    "test:tools": "npm test --workspace @aiw/tools",
+    "test:server": "npm test --workspace @aiw/server",
+    "test:llm": "npm test --workspace @aiw/llm",
+    "test:telemetry": "npm test --workspace @aiw/telemetry",
+    "test:viewer": "npm test --workspace @aiw/viewer",
+    "test:files": "node --import tsx --test",
+    "test:fast": "node --import tsx --test packages/telemetry/test/telemetry.test.ts packages/llm/test/prices.test.ts packages/core/test/variant.test.ts packages/core/test/registry.test.ts packages/core/test/refs.test.ts packages/core/test/render.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.4",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}
