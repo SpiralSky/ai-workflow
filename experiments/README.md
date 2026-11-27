@@ -14,6 +14,42 @@ budget and staged evaluation.
 
 ## Commands
 
+### Fixture verification
+
+From the repository root, use these separate checks before evaluation:
+
+```bash
+npm run check:fixtures                                  # all L1–L5, local Python only
+npm run check:fixtures -- L3-import-cycle                # one affected fixture
+npm run check:fixtures -- L1-rename-sku L4-currency-param # selected fixtures (commas also accepted)
+npm run check:admission -- --dry-run L3-import-cycle     # print commands without executing
+npm run check:admission -- L3-import-cycle               # build aiw-base, then Docker self-check
+npm run check:admission                                 # Docker self-check for all problems
+```
+
+The local check requires Python **3.12** (`python3.12` on PATH), Git and a POSIX shell.
+It uses only the standard library, disposable temporary copies of the tracked fixtures,
+and no provider account or Docker. It pins both interpreter names used by `checks/check.sh`
+to Python 3.12, checks exactly **65** clean fulfil tests, requires an unsolved unittest
+failure for each selected L problem, applies its reference patch, and requires all three
+task/hidden-regression/visible suites to pass. It also checks each prompt against its
+`reference/notes.md` `fixWords` and verifies rejection of every injected fix word. This is
+the leak-check alternative to executing the documented lazy solution variants; it does
+not exercise those code variants. Unknown IDs fail. Each subprocess has a 120-second
+timeout, and temporary files are removed on success or failure.
+
+Docker admission requires Node >=22.13, dependencies installed with `npm ci`, Bash,
+and access to a running Docker daemon. Building the image needs network access for its
+base image, Node and Python tools; no model credentials are needed. The script uses the
+repository root as build context for `experiments/docker/aiw-base/Dockerfile`, tags
+`aiw-base:latest`, then invokes the local `aiw problems check` CLI with the requested IDs
+(no IDs means all problems, including dev/smoke). It stops on Docker/build/check failures.
+Dry-run prints both commands without probing Docker or loading Node dependencies.
+The live checker writes `.selfcheck.json` evidence; the local check never writes admission
+evidence. Docker additionally verifies fresh-container patch replay and repeated stability.
+
+### Evaluation and reports
+
 Run from the repo root (`npx aiw --help` lists every option):
 
 ```bash

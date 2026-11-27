@@ -1,5 +1,43 @@
 # AI Workflow — Handoff
 
+## 2026-11-27: local fixture verification and Docker admission entry points
+
+Prepared on `fix/p0-benchmark-verification` in a scratch clone based on `f7f0015`;
+this patch awaits the separate Steward landing step. No commit or push was made.
+
+- `npm run check:fixtures` verifies all L1–L5 on disposable copies with Python 3.12,
+  or accepts full IDs separated by spaces/commas. It requires exactly 65 clean fulfil
+  tests, an unsolved unittest failure, and a reference pass across task, independent
+  hidden regression and visible suites. It checks prompt fixWords and rejects injected
+  hints (the brief's permitted leak-check alternative to lazy code variants).
+- `npm run check:admission -- [<id> ...]` checks Docker availability, builds
+  `aiw-base:latest` from repository-root context, then runs the local production
+  `aiw problems check` CLI. No IDs means all problems; `--dry-run` prints commands.
+  Setup and coverage are documented in `experiments/README.md#fixture-verification`.
+
+Verification in this scratch session:
+- **Passed:** all five local fixtures in **28.7 seconds**: 65 clean-base tests,
+  5 expected unsolved failures, 5 reference passes, 15 injected fixWord rejections.
+  Reference suite counts (task / hidden regression / visible): L1 **4/65/65**,
+  L2 **4/65/65**, L3 **3/66/66**, L4 **5/65/65**, L5 **1/65/65**.
+- **Passed:** a filtered L1/L4 run in **10.6 seconds**, including comma/space parsing
+  and deduplication; unknown-ID and Python-version rejection; root `npm run typecheck`;
+  admission Bash syntax, selected/all dry-runs, unknown-option rejection and four
+  stubbed checks (selected forwarding/root context, all forwarding, build failure,
+  self-check failure). Patch whitespace validation passed.
+- **Unavailable:** live admission stopped at `docker info`, exit 1, with
+  `permission denied while trying to connect to the docker API at unix:///var/run/docker.sock`.
+  Socket exists as `srw-rw---- nobody:nobody`; despite the session's `nobody` group,
+  connection is denied. No image build or real container grading ran. Image dependency
+  downloads and fresh-container stability remain unverified on this machine.
+- **Not run:** root `npm test` (explicitly excluded); targeted runner tests (no runner
+  files changed). Existing Node dependencies were copied into the scratch clone from
+  the shared checkout for typecheck; no dependency/lockfile changes are included.
+
+Local green checks do not create `.selfcheck.json` or establish Docker admission.
+The broader onboarding/rules/worktree/PR work is outside this step and was left untouched.
+
+
 > **To resume**: read this file, then see the [Roadmap](README.md#roadmap) in the main README for pending work.
 
 ## 2026-11-27: self-check isolation and reported admission (patch awaiting verification)

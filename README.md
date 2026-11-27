@@ -128,6 +128,19 @@ Specs in [docs/specifications/](docs/specifications/features/README.md) are the 
 
 ## Running
 
+Benchmark fixture checks run from the repository root:
+
+```bash
+npm run check:fixtures                            # Python 3.12 + Git + sh; all L1–L5
+npm run check:fixtures -- L1-rename-sku            # affected fixture only
+npm run check:admission -- --dry-run              # inspect Docker admission commands
+npm run check:admission                          # npm ci + Docker access required
+```
+
+See [fixture verification](experiments/README.md#fixture-verification) for setup, filtering,
+coverage and the distinction between local feedback and Docker admission. Neither check
+needs a model account.
+
 <details>
 <summary>Setup and running experiments</summary>
 
