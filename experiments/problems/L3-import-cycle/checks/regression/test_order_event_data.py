@@ -1,5 +1,6 @@
 import unittest
-from fulfil.api import OrderEventData
+import fulfil.api
+from fulfil.api import OrderEventData, OrderService
 from fulfil.events.handlers import order_placed_event
 from fulfil.models.money import Money
 from fulfil.models.order import Order, OrderLine
@@ -8,6 +9,14 @@ from fulfil.reports import order_event_data
 
 
 class OrderEventDataTests(unittest.TestCase):
+    def test_api_exports_remain_available(self):
+        namespace = {}
+        exec("from fulfil.api import *", namespace)
+        for name, value in (("OrderEventData", OrderEventData), ("OrderService", OrderService)):
+            with self.subTest(name=name):
+                self.assertIn(name, fulfil.api.__all__)
+                self.assertIs(namespace.get(name), value)
+
     def test_report_data_and_placed_event_keep_order_values(self):
         for currency in ("USD", "EUR", "GBP"):
             order = Order("ord-42", "cus-8", currency,

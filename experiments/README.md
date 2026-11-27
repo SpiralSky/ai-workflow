@@ -33,9 +33,13 @@ and no provider account or Docker. It pins both interpreter names used by `check
 to Python 3.12, checks exactly **65** clean fulfil tests, requires an unsolved unittest
 failure for each selected L problem, applies its reference patch, and requires all three
 task/hidden-regression/visible suites to pass. It also checks each prompt against its
-`reference/notes.md` `fixWords` and verifies rejection of every injected fix word. This is
-the leak-check alternative to executing the documented lazy solution variants; it does
-not exercise those code variants. Unknown IDs fail. Each subprocess has a 120-second
+`reference/notes.md` `fixWords` and verifies rejection of every injected fix word. It executes
+13 incomplete code variants through the same grading shell script, requiring rejection by
+the intended check: stale names/exports, forwarded rounding, delayed/deleted reporting APIs,
+incomplete currency propagation, report-only refund deduplication, disabled callbacks and
+an API-only repair that leaves standalone CLI buses broken. L5 startup scenarios run with
+optimization both disabled and enabled; its original/reference are also checked with
+`PYTHONOPTIMIZE=1`. Unknown IDs fail. Each subprocess has a 120-second
 timeout, and temporary files are removed on success or failure.
 
 Docker admission requires Node >=22.13, dependencies installed with `npm ci`, Bash,

@@ -2,6 +2,8 @@
 import ast
 import importlib
 import unittest
+import sys
+from decimal import Decimal
 from pathlib import Path
 
 PUBLIC_NAMES = ['BuyXGetY', 'CategoryPriceRule', 'FixedDiscount', 'MinimumQuantityRule', 'PercentageDiscount', 'PriceBand', 'PriceBook', 'PriceQuote', 'PriceRule', 'PricingContext', 'PricingEngine', 'Promotion', 'PromotionBook', 'PromotionUsage', 'SkuPriceRule', 'TaxPolicy', 'allocate_discount', 'apply_coupon_stack', 'apply_rules', 'apply_tax_exemptions', 'assert_same_currency', 'basket_minimum', 'best_single_promotion', 'calculate_tax_by_line', 'cap_line_discount', 'cart_discount_cap', 'chargeable_weight_grams', 'choose_shipping_rate', 'combine_duplicate_lines', 'compare_quotes', 'compare_unit_prices', 'currency_increment', 'discount_allocation', 'discount_basis', 'discount_over_limit', 'discount_percent', 'effective_unit_price', 'exempt_order_amount', 'free_shipping_eligible', 'line_discount_for_display', 'line_fingerprint', 'line_is_tax_exempt', 'margin_percent', 'merge_tax_policies', 'normalize_promotion_code', 'order_taxable_total', 'percent_of', 'percentage_of_tax_inclusive', 'per_unit_discount', 'price_breaks', 'price_for_product', 'price_with_margin', 'price_with_markup', 'promotion_candidate_order', 'promotion_is_expired', 'promotion_savings', 'quote_breakdown', 'round_cash_amount', 'round_minor', 'round_percentage', 'round_to_increment', 'rule_effective_date', 'savings_rate', 'service_fee', 'shipping_discount', 'shipping_tax', 'split_minor', 'surcharge_for_remote_postcode', 'tax_for', 'tax_included_amount', 'tax_rate_for', 'tax_summary', 'taxable_subtotal', 'total_lines', 'validate_quote', 'validate_rule_set']
@@ -52,6 +54,25 @@ class SplitPricingTests(unittest.TestCase):
                 for name in names:
                     self.assertIn(name, defined, group + "." + name + " must be defined here, not re-exported")
                     self.assertEqual(getattr(module, name).__module__, module.__name__)
+
+    def test_round_minor_computation_stays_in_rounding(self):
+        module = importlib.import_module("fulfil.pricing.rounding")
+        owner = Path(module.__file__).resolve()
+        calls = set()
+
+        def record(frame, event, arg):
+            if event == "call" and frame.f_globals.get("__name__", "").startswith("fulfil."):
+                calls.add(Path(frame.f_code.co_filename).resolve())
+
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(record)
+            for mode, expected in (("half_up", (2, -2)), ("down", (1, -1)), ("up", (2, -2))):
+                for value, answer in zip(("1.5", "-1.5"), expected):
+                    self.assertEqual(module.round_minor(Decimal(value), mode), answer)
+        finally:
+            sys.setprofile(previous)
+        self.assertEqual(calls, {owner}, "round_minor must compute in rounding, not forward to another fulfil module")
 
     def test_all_previous_public_imports_remain(self):
         module = importlib.import_module("fulfil.pricing")

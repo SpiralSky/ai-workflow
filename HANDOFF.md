@@ -1,5 +1,27 @@
 # AI Workflow — Handoff
 
+## 2026-11-27: L2–L5 grading checks tightened
+
+Prepared on `fix/p0-benchmark-verification` after the independent PR #5 fixture review.
+L2 checks execution ownership of `round_minor`; L3 preserves `OrderEventData` and
+`OrderService` in API `__all__`; L4 checks currency on both invoice-line amounts;
+L5 checks standalone CLI buses and keeps its scenario invariants active under optimization.
+The local verifier now executes 13 incomplete code variants as well as prompt-leak probes.
+
+Validation entry points: `npm run check:fixtures` (Python 3.12, L1–L5 originals/references/
+shortcuts) and `npm run typecheck` both **passed** in the scratch clone based on `d37af8d`.
+The complete local fixture run took **54.0 seconds**: 65 clean-base tests, 5 original
+rejections, 5 reference passes, 13 code-shortcut rejections and 15 injected-hint rejections.
+Reference task/hidden/visible counts: L1 **4/65/65**, L2 **5/65/65**, L3 **3/67/66**,
+L4 **5/65/65**, L5 **1/65/65**. L5 also rejected the original and passed the reference
+under `PYTHONOPTIMIZE=1`. Patch whitespace validation passed. Dependencies for typecheck
+were copied from the shared checkout; no install, lockfile or package changes were needed.
+Root `npm test` was **not run**, as requested. Delivery is a patch for Steward to land;
+no commit, push, merge or tag was made, and the shared checkout was left unchanged.
+Docker admission is separate and has not been rerun for these changed fixture identities.
+The independent review's L4 CLI refund display ambiguity and L5 legacy-refund replay
+behavior remain outside this grading-only repair; passing these checks does not settle them.
+
 ## 2026-11-27: P0 review defects fixed (patch pending landing)
 
 **State:** patch prepared against `fix/p0-benchmark-verification` at `d37af8d`.

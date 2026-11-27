@@ -43,6 +43,8 @@ class CurrencyTests(unittest.TestCase):
                 self.assertIn(symbol + amount, text)
             self.assertEqual(invoice_total_label(order), "Amount due: " + symbol + "28.00 " + currency)
             rows = invoice_lines(order)
+            self.assertEqual(rows[0]["amount"], symbol + "22.50")
+            self.assertEqual(rows[1]["amount"], symbol + "2.50")
             self.assertEqual(rows[0]["unit_price"], symbol + "12.50")
             self.assertEqual(rows[0]["discount"], symbol + "2.50")
             self.assertEqual(rows[0]["discount_per_unit"], symbol + "1.25")

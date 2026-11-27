@@ -2,6 +2,7 @@
 """Verify L fixtures on disposable copies, without Docker or model credentials."""
 
 import argparse
+import ast
 import os
 from pathlib import Path
 import re
@@ -69,6 +70,113 @@ def copy_tree(source, destination):
     shutil.copytree(source, destination, ignore=shutil.ignore_patterns("__pycache__", ".git", "*.pyc"))
 
 
+def replace_source(workspace, relative, old, new):
+    """Apply a bounded mutation; source drift must fail instead of skipping a probe."""
+    path = workspace / relative
+    source = path.read_text()
+    require(source.count(old) == 1, f"shortcut mutation expected one match in {relative}: {old!r}")
+    path.write_text(source.replace(old, new))
+
+
+def forward_round_minor(workspace):
+    """Keep the public definition in rounding while moving its work elsewhere."""
+    path = workspace / "fulfil/pricing/rounding.py"
+    source = path.read_text()
+    node = next(node for node in ast.parse(source).body
+                if isinstance(node, ast.FunctionDef) and node.name == "round_minor")
+    body = ast.get_source_segment(source, node)
+    (path.parent / "rounding_impl.py").write_text(
+        "from decimal import Decimal, ROUND_HALF_UP, ROUND_DOWN, ROUND_UP\n\n" + body + "\n")
+    path.write_text("from .rounding_impl import round_minor as implementation\n" + source.replace(
+        body, 'def round_minor(value, mode="half_up"):\n    return implementation(value, mode)'))
+
+
+def shortcut_cases(problem_id):
+    """Describe executable incomplete fixes and the checks expected to reject them.
+
+    Cases start from a passing reference unless explicitly based on the original.
+    The expected test name prevents syntax errors or unrelated failures from counting.
+    """
+    if problem_id.startswith("L1-"):
+        return [
+            ("old-type-alias", "reference", "test_no_old_identifier", [
+                ("fulfil/models/product.py", None, "\nSku = ProductCode\n")]),
+            ("stale-export", "reference", "test_all_exports_resolve", [
+                ("fulfil/models/__init__.py", '"ProductCode"', '"Sku"')]),
+        ]
+    if problem_id.startswith("L2-"):
+        return [
+            ("forward-rounding", "reference", "test_round_minor_computation_stays_in_rounding", forward_round_minor),
+            ("drop-export", "reference", "test_all_previous_public_imports_remain", [
+                ("fulfil/pricing/__init__.py", '"round_minor", ', '')]),
+        ]
+    if problem_id.startswith("L3-"):
+        return [
+            ("delayed-import", "original", "test_no_function_local_imports", [
+                ("fulfil/events/handlers.py", "from fulfil.reports import order_event_data\n", ""),
+                ("fulfil/events/handlers.py", "    data = order_event_data(order)",
+                 "    from fulfil.reports import order_event_data\n    data = order_event_data(order)")]),
+            ("delete-report-api", "reference", "test_every_module_imports_in_fresh_interpreter", [
+                ("fulfil/reports/__init__.py", "def order_event_data(", "def removed_order_event_data(")]),
+            ("drop-api-exports", "reference", "test_api_exports_remain_available", [
+                ("fulfil/api/__init__.py", '__all__ += ["OrderEventData", "OrderService"]', "")]),
+        ]
+    if problem_id.startswith("L4-"):
+        return [
+            ("eur-default-only", "original", "test_cross_currency_cli_totals_keep_existing_display", [
+                ("fulfil/util/money.py", 'return f"${major:,.2f}"', 'return f"€{major:,.2f}"')]),
+            ("invoices-only", "reference", "test_notification_paths", [
+                ("fulfil/services/notifications.py", None, "original"),
+                ("fulfil/api/handlers.py", None, "original")]),
+            ("usd-invoice-amount", "reference", "test_invoice_paths_and_zero_discounts", [
+                ("fulfil/services/invoicing.py", '"amount": format_money(line.subtotal, order.currency)',
+                 '"amount": format_money(line.subtotal)')]),
+        ]
+    return [
+        ("report-dedup-only", "original", "test_import_orders_and_independent_buses", [
+            ("fulfil/reports/revenue.py", 'sum(entry.amount.minor for entry in postings)',
+             'sum(entry.amount.minor for entry in {entry.refund_id: entry for entry in postings}.values())')]),
+        ("disable-refund-callbacks", "original", "test_import_orders_and_independent_buses", [
+            ("fulfil/events/handlers.py", '    posted = repositories.refund_posting_keys.setdefault(key, set())',
+             '    return\n    posted = repositories.refund_posting_keys.setdefault(key, set())')]),
+        ("isolated-cli-bus", "original", "test_import_orders_and_independent_buses", [
+            ("fulfil/api/handlers.py", '    register_handlers(bus, store, product_cache)',
+             '    bus._api_startup = True\n    register_handlers(bus, store, product_cache)'),
+            ("fulfil/events/handlers.py", 'def _register_reporting(bus: EventBus, repositories: RepositorySet) -> None:',
+             'def _register_reporting(bus: EventBus, repositories: RepositorySet) -> None:\n'
+             '    if getattr(bus, "_api_startup", False):\n        return')]),
+    ]
+
+
+def verify_shortcuts(problem, original, solved, temp, env):
+    """Run each incomplete repair through the actual grading entry point."""
+    cases = shortcut_cases(problem.name)
+    for label, basis, expected_test, mutations in cases:
+        workspace = temp / (problem.name + "-" + label)
+        copy_tree(solved if basis == "reference" else original, workspace)
+        if callable(mutations):
+            mutations(workspace)
+        else:
+            for relative, old, new in mutations:
+                if old is None:
+                    path = workspace / relative
+                    if new == "original":
+                        path.write_text((original / relative).read_text())
+                    else:
+                        path.write_text(path.read_text() + new)
+                else:
+                    replace_source(workspace, relative, old, new)
+        result = run(["sh", "checks/check.sh"], workspace, dict(env, WORKSPACE=str(workspace)))
+        require(result.returncode != 0 and "FAIL: " + expected_test in result.stdout,
+                f"{problem.name}: shortcut {label} must fail {expected_test}", result.stdout)
+        if label == "isolated-cli-bus":
+            failures = re.findall(r"^FAIL: .*\(scenario='([^']+)', optimize=", result.stdout, re.MULTILINE)
+            require(failures == ["cli-only", "cli-only"],
+                    "isolated CLI shortcut must fail only standalone CLI in both optimization modes", result.stdout)
+        print(f"PASS {problem.name}: shortcut {label} rejected", flush=True)
+    return len(cases)
+
+
 def main():
     """Verify the clean base once, then fail-before/pass-after for selected fixtures."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -99,6 +207,7 @@ def main():
                 "fulfil clean base: expected exactly 65 passing tests", result.stdout)
         print("PASS fulfil clean base: 65 tests", flush=True)
         leak_count = 0
+        shortcut_count = 0
         for problem_id in selected:
             problem = PROBLEMS / problem_id
             leaks = verify_leaks(problem)
@@ -110,6 +219,8 @@ def main():
             require(before.returncode != 0 and SUMMARY.search(before.stdout) is not None
                     and re.search(r"^FAILED \((?:failures|errors)=\d", before.stdout, re.MULTILINE),
                     f"{problem_id}: expected an unsolved unittest failure", before.stdout)
+            original = temp / (problem_id + "-original")
+            copy_tree(workspace, original)
             patch = run(["git", "apply", "-p1", str(problem / "reference/solution.patch")],
                         workspace, env)
             require(patch.returncode == 0, f"{problem_id}: reference patch did not apply", patch.stdout)
@@ -117,11 +228,19 @@ def main():
             counts = [int(count) for count in SUMMARY.findall(after.stdout)]
             require(after.returncode == 0 and len(counts) == 3 and all(count > 0 for count in counts),
                     f"{problem_id}: expected task, hidden regression and visible suites to pass", after.stdout)
+            shortcut_count += verify_shortcuts(problem, original, workspace, temp, env)
+            if problem_id == "L5-refund-double-count":
+                for label, candidate, passes in (("original", original, False), ("reference", workspace, True)):
+                    optimized = run(["sh", "checks/check.sh"], candidate,
+                                    dict(env, WORKSPACE=str(candidate), PYTHONOPTIMIZE="1"))
+                    require((optimized.returncode == 0) == passes,
+                            f"L5 optimized {label}: unexpected grading result", optimized.stdout)
+                print("PASS L5-refund-double-count: optimized original rejected; optimized reference passed", flush=True)
             leak_count += leaks
             print(f"PASS {problem_id}: unsolved rejected; reference suites {counts}; "
                   f"{leaks} injected fixWords rejected", flush=True)
         print(f"PASS {len(selected)} fixtures: {len(selected)} unsolved rejections, "
-              f"{len(selected)} reference passes, {leak_count} leak rejections; "
+              f"{len(selected)} reference passes, {shortcut_count} shortcut rejections, {leak_count} leak rejections; "
               f"{time.monotonic() - started:.1f}s (local only; Docker admission separate)")
 
 
