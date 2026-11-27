@@ -23,6 +23,10 @@
     "test:telemetry": "npm test --workspace @aiw/telemetry",
     "test:viewer": "npm test --workspace @aiw/viewer",
     "test:files": "node --import tsx --test",
+    "test:p0-manifest": "node --import tsx --test packages/runner/test/problems-manifest.test.ts packages/runner/test/config.test.ts",
+    "test:p0-build": "node --import tsx --test packages/runner/test/problems-build.test.ts packages/runner/test/problems-overlay.test.ts",
+    "test:p0-selfcheck": "node --import tsx --test packages/runner/test/problems-selfcheck.test.ts packages/runner/test/problems-grading.test.ts",
+    "test:p0-admission": "node --import tsx --test packages/runner/test/problems-image-admission.test.ts packages/runner/test/container-image.test.ts",
     "test:fast": "node --import tsx --test packages/telemetry/test/telemetry.test.ts packages/llm/test/prices.test.ts packages/core/test/variant.test.ts packages/core/test/registry.test.ts packages/core/test/refs.test.ts packages/core/test/render.test.ts"
   },
   "devDependencies": {
