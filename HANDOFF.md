@@ -4,7 +4,8 @@
 
 `dev` is the integration branch for the restart at `2538812`. Its inputs are benchmark
 verification (`86ab52e`), onboarding and operating rules (`65f485e`), and worktree and proposal
-triage (`cb48dac`). Use `main` for the maintained line. This integration is delivered as a patch
+triage (`cb48dac`). Use `main` for the maintained line.
+Landed 2026-11-27: `dev` (pushed to origin) also merges `fix/dev-p0-scripts` (root `test:p0-*` scripts) and `fix/podman-engine` (Podman engine option, L1–L5 admission passed). Old remote `dot/*` branches were deleted except `dot/procedural-selection-20261113` (backs open PR #5); the `dot/` branch prefix is retired in favour of `main`/`dev`. This integration is delivered as a patch
 for Steward landing.
 
 The seven package workspaces implement the runner, providers and accounting, tools, framework,
@@ -100,8 +101,8 @@ It is historical evidence, not active instructions.
 - Superseded draft stack: [#1](https://github.com/SpiralSky/ai-workflow/pull/1),
   [#2](https://github.com/SpiralSky/ai-workflow/pull/2),
   [#3](https://github.com/SpiralSky/ai-workflow/pull/3),
-  [#4](https://github.com/SpiralSky/ai-workflow/pull/4). Selected runtime/provider work was imported
+  [#4](https://github.com/SpiralSky/ai-workflow/pull/4), closed 2026-11-27. Selected runtime/provider work was imported
   by `0e902c3`; Specplane migration and native-harness work were deliberately excluded.
 - Existing `archive/dot/*` and `archive/status/*` tags preserve earlier branch history, subject
-  to the tip discrepancy above. Ignored `experiments/runs-archive/` is not included in a fresh clone.
+  plus `archive/status/monitor-2026-11-04-tip` (tip `358fd54` of the old status branch). Ignored `experiments/runs-archive/` is not included in a fresh clone.
 - [Feature specs](docs/specifications/features/README.md) and [ideas](docs/ideas/) retain design history.
