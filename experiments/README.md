@@ -17,12 +17,31 @@ budget and staged evaluation.
 Run from the repo root (`npx aiw --help` lists every option):
 
 ```bash
-npx aiw problems build            # build problem images
+npx aiw problems build            # verify clean bases and materialize problem workspaces
 npx aiw problems check            # self-check: checks fail before, pass with the reference solution
 npx aiw eval --problems dev --mode compare --tools S
 npx aiw report <run-dir>... --name <report-name>
 npx aiw view                      # results viewer
 ```
+
+Large-problem builds require Docker access and the `aiw-base:latest` image. From the repo root:
+
+```bash
+docker build -t aiw-base:latest -f experiments/docker/aiw-base/Dockerfile .
+npx aiw problems build L1-rename-sku
+```
+
+Each selected clean codebase is verified once per build call with
+`python -m unittest discover -s tests` in Docker (the fulfil base has 65 tests).
+An unsuccessful exit, zero tests, or a missing unittest summary stops the build;
+Docker/image availability errors are reported separately from fixture test failures.
+The base is mounted read-only with Python bytecode writes disabled. No provider account is needed.
+Workspaces are prepared in a disposable sibling directory: copy the base, apply the overlay,
+and strip `.git` and `__pycache__` entries before replacing `workspace/`. Validation failures
+preserve the existing workspace. Promotion uses same-filesystem renames with rollback; an abrupt
+process or machine shutdown during the rename sequence may leave the previous workspace in
+`.workspace-build-*/previous` for recovery. Builds do not run the Docker self-check or build
+individual problem images; use `problems check` for admission.
 
 Modes: `baseline`, `branch-only`, `orchestrate`; `compare` runs all three. Measured runs use
 `gpt-6-luna` on OpenAI Flex with a per-run `--budget` (framework-runner §4.1, §6.5).

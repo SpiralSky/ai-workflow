@@ -5,7 +5,7 @@
 
 import { execFile as _execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { readdir, readFile, rm, stat, writeFile, lstat, cp } from "node:fs/promises";
+import { readdir, readFile, rm, stat, writeFile, lstat, cp, mkdtemp, rename } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute, sep } from "node:path";
 import { loadProblemManifests, assertKnownProblemIds } from "./manifest.ts";
 import { createHash } from "node:crypto";
@@ -80,6 +80,85 @@ export async function applyProblemOverlay(overlayDir: string, workspaceDir: stri
   for (const target of targets) await rm(target, { recursive: true, force: true });
 }
 
+/** Verify the clean base in Docker; infrastructure failures are distinct from fixture failures. */
+async function verifyCodebase(codebaseDir: string): Promise<void> {
+  let output: string;
+  try {
+    const result = await execFile("docker", [
+      "run", "--rm", "--pull=never", "-v", `${resolve(codebaseDir)}:/work:ro`,
+      "-w", "/work", "-e", "PYTHONDONTWRITEBYTECODE=1", "aiw-base:latest",
+      "python", "-m", "unittest", "discover", "-s", "tests",
+    ], { maxBuffer: 10 * 1024 * 1024 });
+    // unittest normally writes its summary to stderr, not stdout.
+    output = `${result.stdout}\n${result.stderr}`;
+  } catch (cause) {
+    const error = cause as Error & { code?: string | number; stdout?: string; stderr?: string };
+    const detail = `${error.stdout ?? ""}\n${error.stderr ?? ""}\n${error.message}`;
+    const unavailable = ["ENOENT", "EACCES", "EPERM", 125].includes(error.code ?? "") ||
+      /No such image|Unable to find image|Cannot connect to the Docker daemon|Is the docker daemon running|error during connect|permission denied.*docker\.sock|permission denied while trying to connect to the [Dd]ocker|Error response from daemon/i.test(detail);
+    throw new Error(unavailable
+      ? `Docker unavailable while verifying codebase ${codebaseDir}: ${detail.trim()}`
+      : `Clean codebase tests failed for ${codebaseDir}: ${detail.trim()}`, { cause });
+  }
+  const summaries = [...output.matchAll(/^Ran (\d+) tests? in .+$/gm)];
+  if (!summaries.length || summaries.some((match) => Number(match[1]) < 1)) {
+    throw new Error(`Clean codebase verification for ${codebaseDir}: expected at least 1 test; ` +
+      `zero tests ran or unittest summary missing.\n${output.trim()}`);
+  }
+}
+
+/** Remove repository metadata and Python caches without following symbolic links. */
+async function stripWorkspaceArtifacts(dir: string): Promise<void> {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.name === ".git" || entry.name === "__pycache__") {
+      await rm(path, { recursive: true, force: true });
+    } else if (entry.isDirectory()) {
+      await stripWorkspaceArtifacts(path);
+    }
+  }
+}
+
+/**
+ * Build and validate beside the destination, then promote by rename on the same filesystem.
+ * Keep the previous workspace until promotion succeeds, restoring it if promotion fails.
+ */
+async function materializeWorkspace(codebaseDir: string, problemDir: string): Promise<void> {
+  const stagingDir = await mkdtemp(join(problemDir, ".workspace-build-"));
+  const stagedWorkspace = join(stagingDir, "workspace");
+  const backup = join(stagingDir, "previous");
+  const workspaceDir = join(problemDir, "workspace");
+  let backedUp = false;
+  let preserveBackup = false;
+  try {
+    await cp(codebaseDir, stagedWorkspace, { recursive: true });
+    await applyProblemOverlay(join(problemDir, "overlay"), stagedWorkspace);
+    await stripWorkspaceArtifacts(stagedWorkspace);
+    await writeFile(join(problemDir, ".dockerignore"), "*\n!workspace/\n");
+    try {
+      await rename(workspaceDir, backup);
+      backedUp = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    try {
+      await rename(stagedWorkspace, workspaceDir);
+    } catch (cause) {
+      if (backedUp) {
+        try {
+          await rename(backup, workspaceDir);
+        } catch (restoreError) {
+          preserveBackup = true;
+          throw new AggregateError([cause, restoreError], `Workspace promotion and restoration failed; previous workspace retained at ${backup}`);
+        }
+      }
+      throw cause;
+    }
+  } finally {
+    if (!preserveBackup) await rm(stagingDir, { recursive: true, force: true });
+  }
+}
+
 /**
  * Builds problem workspaces for the given problem ids (or all if none given).
  * Creates the workspace directory from the codebase + overlay.
@@ -90,6 +169,8 @@ export async function buildProblems(problemIds: string[], problemsDir: string): 
   const manifests = loadProblemManifests(problemsDir);
   assertKnownProblemIds(problemIds, manifests);
   const ids = problemIds.length > 0 ? problemIds : manifests.map((task) => task.id);
+
+  const verifiedCodebases = new Set<string>();
 
   for (const id of ids) {
     process.stderr.write(`[problems] building ${id}...\n`);
@@ -102,46 +183,14 @@ export async function buildProblems(problemIds: string[], problemsDir: string): 
 
       const codebaseDir = join(problemsDir, "_codebases", cb);
 
-      // Verify codebase tests (best-effort — skip if base image is missing)
-      try {
-        await execFile("docker", [
-          "run",
-          "--rm",
-          "-v",
-          `${codebaseDir}:/work`,
-          "-w",
-          "/work",
-          "aiw-base:latest",
-          "python",
-          "-m",
-          "unittest",
-          "discover",
-        ], { maxBuffer: 10 * 1024 * 1024 });
-      } catch (err: unknown) {
-        const e = err as Error & { stderr?: string };
-        if (typeof e.message === "string" && e.message.includes("No such image")) {
-          process.stderr.write(`[problems] warning: aiw-base:latest not found, skipping codebase test for ${id}\n`);
-        } else {
-          process.stderr.write(`[problems] warning: codebase tests failed for ${id}: ${e.message}\n`);
-        }
+      if (!verifiedCodebases.has(codebaseDir)) {
+        await verifyCodebase(codebaseDir);
+        verifiedCodebases.add(codebaseDir);
       }
-
-      // Copy codebase → workspace/
-      const workspaceDir = join(problemDir, "workspace");
-      await rm(workspaceDir, { recursive: true, force: true });
-      await execFile("cp", ["-r", codebaseDir + "/.", workspaceDir]);
-
-      await applyProblemOverlay(join(problemDir, "overlay"), workspaceDir);
-
-      // Strip .git/ and __pycache__/
-      await rm(join(workspaceDir, ".git"), { recursive: true, force: true });
-      await execFile("find", [workspaceDir, "-name", "__pycache__", "-type", "d", "-exec", "rm", "-rf", "{}", "+"])
-        .catch(() => void 0);
+      await materializeWorkspace(codebaseDir, problemDir);
+    } else {
+      await writeFile(join(problemDir, ".dockerignore"), "*\n!workspace/\n");
     }
-
-    // Generate .dockerignore
-    const dockerIgnorePath = join(problemDir, ".dockerignore");
-    await writeFile(dockerIgnorePath, "*\n!workspace/\n");
 
     process.stderr.write(`[problems] built ${id}\n`);
   }

@@ -2,6 +2,37 @@
 
 > **To resume**: read this file, then see the [Roadmap](README.md#roadmap) in the main README for pending work.
 
+## 2026-11-27: clean-base verification and disposable workspace builds
+
+`buildProblems` now verifies each distinct selected clean codebase once per call using
+`python -m unittest discover -s tests` in `aiw-base:latest`. It requires exit 0 and a
+positive unittest count; missing summaries, empty suites, and failing tests stop the build.
+Docker executable/image/daemon/permission failures have a separate `Docker unavailable`
+message. The base is mounted read-only, bytecode writes are disabled, and missing images
+are not pulled automatically. No model credentials are required.
+
+Large workspaces are copied, overlaid and stripped of `.git`/`__pycache__` in a disposable
+sibling directory before promotion. The previous workspace is retained until promotion
+succeeds, with rollback on a failed rename. A process/machine crash during promotion can
+leave a `.workspace-build-*/previous` backup; automatic crash recovery is not implemented.
+The build remains per problem: earlier successful builds remain if a later problem fails.
+
+Verification in this scratch session:
+- **Passed:** all 12 new build regression tests and the existing overlay test file;
+  root `npm run typecheck`; local Python 3.12 explicit discovery (65 fulfil tests).
+- **Blocked:** root `npm test` runs but unrelated auth/provenance/packaged-runtime tests
+  fail under this sandbox (`spawnSync EPERM`, auth rejects the `nobody`-owned `/tmp`,
+  and Python descendant/readiness checks require a verified tool venv missing in the clone).
+  The landing environment must rerun the full suite before committing.
+- **Blocked:** live Docker admission. The production CLI build exits nonzero with a clear
+  Docker availability error because Docker socket access is denied, preserving tracked
+  fixture workspaces. Stubbed Docker regression cases cover positive/zero counts, test
+  failures, image/daemon/permission errors and disposable staging; they do not admit fixtures.
+
+Dependencies were copied from the existing checkout into the scratch clone after offline
+`npm ci` found an uncached package. No lockfile or dependency changes are part of this patch.
+Changes cover clean-base builds only; manifest discovery from the previous change is retained.
+
 ## 2026-11-27: shared manifest discovery and CLI help
 
 Eval, problem build, and problem check now share validated manifest discovery. Hidden

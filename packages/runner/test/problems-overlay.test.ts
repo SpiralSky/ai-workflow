@@ -110,7 +110,7 @@ test("production build keeps the control file out of a materialized large proble
   const bin = join(dir, "bin");
   await mkdir(bin);
   // Stub only the pre-overlay Docker verification: no container/image/network operations.
-  await writeFile(join(bin, "docker"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await writeFile(join(bin, "docker"), "#!/bin/sh\nprintf 'Ran 1 test in 0.001s\\n\\nOK\\n' >&2\nexit 0\n", { mode: 0o755 });
   const moduleURL = new URL("../src/problems/index.ts", import.meta.url).href;
   await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
     `import { buildProblems } from ${JSON.stringify(moduleURL)}; await buildProblems(["large-fixture"], ${JSON.stringify(problems)});`],
