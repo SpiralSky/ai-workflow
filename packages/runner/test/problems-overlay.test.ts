@@ -104,7 +104,7 @@ test("production build keeps the control file out of a materialized large proble
   await mkdir(join(problem, "overlay"), { recursive: true });
   await writeFile(join(codebase, "keep.py"), "base");
   await writeFile(join(codebase, "remove.py"), "remove");
-  await writeFile(join(problem, "task.json"), JSON.stringify({ size: "large", codebase: "fixture" }));
+  await writeFile(join(problem, "task.json"), JSON.stringify({ id: "large-fixture", size: "large", codebase: "fixture", turnLimit: 10 }));
   await writeFile(join(problem, "overlay", ".delete"), "remove.py\n");
   await writeFile(join(problem, "overlay", "keep.py"), "overlay");
   const bin = join(dir, "bin");

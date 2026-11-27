@@ -14,7 +14,7 @@
     "typescript-api": "npm:typescript@5.9"
   },
   "scripts": {
-    "test": "tsx --test test/*.test.ts",
+    "test": "node --import tsx --test test/*.test.ts",
     "test:ivm": "AIW_ENGINE=isolated-vm NODE_OPTIONS=--no-node-snapshot tsx --test test/*.test.ts"
   },
   "optionalDependencies": {

@@ -4,5 +4,5 @@
   "type": "module",
   "exports": { ".": "./src/index.ts" },
   "dependencies": { "zod": "^4.6.5" },
-  "scripts": { "test": "tsx --test test/*.test.ts" }
+  "scripts": { "test": "node --import tsx --test test/*.test.ts" }
 }

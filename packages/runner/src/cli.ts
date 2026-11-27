@@ -5,10 +5,12 @@
  * Runner architecture §2.
  */
 
+import { loadProblemManifests } from "./problems/manifest.ts";
 import { collectStaticProvenance } from "./provenance.ts";
 import { parseArgs } from "node:util";
-import { join } from "node:path";
-import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { resolveConfig, buildProvenance, expandModes, DEFAULT_CONCURRENCY, DEFAULT_PROVIDER, defaultClassifierProvider } from "./config.ts";
 import { buildPlan } from "./plan.ts";
 import { createRunDir, generateRunId, writeRunJSON } from "./rundir.ts";
@@ -86,10 +88,10 @@ async function evalCommand(argv: string[]): Promise<void> {
     allowPositionals: true,
   });
 
-  if (!values.problems) { usage(); process.exit(1); }
-  if (!values.mode) { usage(); process.exit(1); }
+  if (!values.problems) { usage(); exitCLI(1); }
+  if (!values.mode) { usage(); exitCLI(1); }
   if (!values.tools || (values.tools !== "S" && values.tools !== "L")) {
-    process.stderr.write("--tools must be S or L\n"); process.exit(1);
+    process.stderr.write("--tools must be S or L\n"); exitCLI(1);
   }
 
   const useDeepSeek = values.provider === "deepseek";
@@ -107,23 +109,7 @@ async function evalCommand(argv: string[]): Promise<void> {
   const root = repoRoot();
   const problemsDir = join(root, "experiments", "problems");
 
-  // Load available problems by reading task.json from each problem directory.
-  const { readdirSync, readFileSync } = await import("node:fs");
-  let available: Array<{ id: string; size: string; set: string }> = [];
-  if (existsSync(problemsDir)) {
-    available = readdirSync(problemsDir)
-      .filter((e) => !e.startsWith("."))
-      .map((id) => {
-        try {
-          const raw = JSON.parse(readFileSync(join(problemsDir, id, "task.json"), "utf8")) as {
-            size?: string; set?: string;
-          };
-          return { id, size: raw.size ?? "small", set: raw.set ?? "reported" };
-        } catch {
-          return { id, size: "small", set: "reported" };
-        }
-      });
-  }
+  const available = loadProblemManifests(problemsDir);
 
   const config = resolveConfig(
     {
@@ -159,7 +145,7 @@ async function evalCommand(argv: string[]): Promise<void> {
     process.stderr.write(
       `Projected cost $${plan.projectedCostUsd.toFixed(4)} exceeds budget $${config.budgetUsd}. Aborting.\n`,
     );
-    process.exit(1);
+    exitCLI(1);
   }
 
   const provenance = collectStaticProvenance(root, config, {
@@ -239,8 +225,8 @@ async function reportCommand(argv: string[]): Promise<void> {
     },
     allowPositionals: true,
   });
-  if (!values.name) { process.stderr.write("--name is required\n"); process.exit(1); }
-  if (positionals.length === 0) { process.stderr.write("At least one run directory required\n"); process.exit(1); }
+  if (!values.name) { process.stderr.write("--name is required\n"); exitCLI(1); }
+  if (positionals.length === 0) { process.stderr.write("At least one run directory required\n"); exitCLI(1); }
   const root = repoRoot();
   await combineRuns(positionals, values.name, root);
 }
@@ -300,7 +286,7 @@ async function problemsCommand(argv: string[]): Promise<void> {
   } else {
     process.stderr.write(`Unknown problems subcommand: ${sub}\n`);
     usage();
-    process.exit(1);
+    exitCLI(1);
   }
 }
 
@@ -312,7 +298,7 @@ async function viewCommand(argv: string[]): Promise<void> {
 
   if (!existsSync(indexerDist)) {
     console.error("[view] Indexer not built. Run: cd packages/viewer && npm run build:indexer");
-    process.exit(1);
+    exitCLI(1);
   }
 
   // Run the indexer (or start it in watch mode)
@@ -334,7 +320,7 @@ async function viewCommand(argv: string[]): Promise<void> {
 
   if (!existsSync(distHTML)) {
     console.error("[view] Viewer app not built. Run: cd packages/viewer && npm run build");
-    process.exit(1);
+    exitCLI(1);
   }
 
   // Serve dist/ over HTTP so the browser can load ES module scripts with crossorigin attributes.
@@ -396,36 +382,70 @@ async function viewCommand(argv: string[]): Promise<void> {
   console.log(`[view] Serving viewer at ${url} (Ctrl+C to stop)`);
 }
 
-async function main(): Promise<void> {
-  const [, , command, ...rest] = process.argv;
-
-  switch (command) {
-    case "auth":
-      await authCommand(rest);
-      break;
-    case "eval":
-      await evalCommand(rest);
-      break;
-    case "report":
-      await reportCommand(rest);
-      break;
-    case "selection":
-      if (rest[0] !== "check") { usage(); process.exit(1); }
-      await selectionCommand(rest.slice(1));
-      break;
-    case "problems":
-      await problemsCommand(rest);
-      break;
-    case "view":
-      await viewCommand(rest);
-      break;
-    default:
-      usage();
-      process.exit(command ? 1 : 0);
+class CLIExit extends Error {
+  readonly code: number;
+  constructor(code: number) {
+    super(`CLI exited with code ${code}`);
+    this.code = code;
   }
 }
 
-main().catch((e) => {
-  process.stderr.write(`Fatal: ${(e as Error).message}\n`);
-  process.exit(1);
-});
+/** Exit helper that throws an in-process sentinel so `runCLI` can be tested without spawning. */
+function exitCLI(code: number): never {
+  throw new CLIExit(code);
+}
+
+/**
+ * Run the `aiw` CLI with the given argument list.
+ * @param argv - CLI arguments excluding `node` and script path
+ * @returns process exit code (0 on success, non-zero on error)
+ */
+export async function runCLI(argv: string[]): Promise<number> {
+  const [command, ...rest] = argv;
+
+  try {
+    switch (command) {
+      case "--help":
+      case "-h":
+        usage();
+        return 0;
+      case "auth":
+        await authCommand(rest);
+        return 0;
+      case "eval":
+        await evalCommand(rest);
+        return 0;
+      case "report":
+        await reportCommand(rest);
+        return 0;
+      case "selection":
+        if (rest[0] !== "check") { usage(); return 1; }
+        await selectionCommand(rest.slice(1));
+        return 0;
+      case "problems":
+        await problemsCommand(rest);
+        return 0;
+      case "view":
+        await viewCommand(rest);
+        return 0;
+      default:
+        usage();
+        return command ? 1 : 0;
+    }
+  } catch (e) {
+    if (e instanceof CLIExit) return e.code;
+    process.stderr.write(`Fatal: ${(e as Error).message}\n`);
+    return 1;
+  }
+}
+
+const isEntrypoint = Boolean(
+  process.argv[1] &&
+  realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url)),
+);
+
+if (isEntrypoint) {
+  runCLI(process.argv.slice(2)).then((code) => {
+    if (code !== 0) process.exit(code);
+  });
+}

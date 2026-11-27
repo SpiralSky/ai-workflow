@@ -5,47 +5,12 @@
 
 import { execFile as _execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { readdir, readFile, access, rm, stat, writeFile, lstat, cp } from "node:fs/promises";
+import { readdir, readFile, rm, stat, writeFile, lstat, cp } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute, sep } from "node:path";
+import { loadProblemManifests, assertKnownProblemIds } from "./manifest.ts";
 import { createHash } from "node:crypto";
 
 const execFile = promisify(_execFile);
-
-/** Shape of task.json in each problem directory. */
-interface TaskJson {
-  size: "smoke" | "small" | "large";
-  set: string;
-  turnLimit: number;
-  codebase?: string;
-  [k: string]: unknown;
-}
-
-/**
- * Returns all problem ids by scanning problemsDir for subdirectories containing task.json.
- */
-async function allProblemIds(problemsDir: string): Promise<string[]> {
-  const entries = await readdir(problemsDir, { withFileTypes: true });
-  const ids: string[] = [];
-  for (const e of entries) {
-    if (!e.isDirectory()) continue;
-    const taskPath = join(problemsDir, e.name, "task.json");
-    try {
-      await access(taskPath);
-      ids.push(e.name);
-    } catch {
-      // no task.json — skip
-    }
-  }
-  return ids;
-}
-
-/**
- * Reads and parses task.json for a given problem.
- */
-async function readTaskJson(problemsDir: string, id: string): Promise<TaskJson> {
-  const raw = await readFile(join(problemsDir, id, "task.json"), "utf8");
-  return JSON.parse(raw) as TaskJson;
-}
 
 /** Reject links along an existing path so copy/delete cannot traverse outside the workspace. */
 async function rejectSymlinkPath(root: string, path: string): Promise<void> {
@@ -122,11 +87,13 @@ export async function applyProblemOverlay(overlayDir: string, workspaceDir: stri
  * @param problemsDir - path to experiments/problems/
  */
 export async function buildProblems(problemIds: string[], problemsDir: string): Promise<void> {
-  const ids = problemIds.length > 0 ? problemIds : await allProblemIds(problemsDir);
+  const manifests = loadProblemManifests(problemsDir);
+  assertKnownProblemIds(problemIds, manifests);
+  const ids = problemIds.length > 0 ? problemIds : manifests.map((task) => task.id);
 
   for (const id of ids) {
     process.stderr.write(`[problems] building ${id}...\n`);
-    const task = await readTaskJson(problemsDir, id);
+    const task = manifests.find((task) => task.id === id)!;
     const problemDir = join(problemsDir, id);
 
     if (task.size === "large") {
@@ -223,19 +190,20 @@ export async function checkProblems(problemIds: string[], problemsDir: string): 
   const { buildImage, startContainer, removeContainer } = await import("../container.ts");
   const { gradeJob } = await import("../grade.ts");
 
-  const ids = problemIds.length > 0 ? problemIds : await allProblemIds(problemsDir);
+  const manifests = loadProblemManifests(problemsDir);
+  assertKnownProblemIds(problemIds, manifests);
+  const ids = problemIds.length > 0 ? problemIds : manifests.map((task) => task.id);
   const failures: string[] = [];
 
   for (const id of ids) {
     process.stderr.write(`[problems] checking ${id}...\n`);
     const problemDir = join(problemsDir, id);
 
-    // Warn if workspace is missing
+    const workspace = join(problemDir, "workspace");
     try {
-      await access(join(problemDir, "workspace"));
-    } catch {
-      process.stderr.write(`[problems] warning: workspace missing for ${id}, skipping\n`);
-      continue;
+      if (!(await stat(workspace)).isDirectory()) throw new Error("not a directory");
+    } catch (cause) {
+      throw new Error(`problem ${id}: workspace directory missing or unreadable: ${workspace}`, { cause });
     }
 
     try {

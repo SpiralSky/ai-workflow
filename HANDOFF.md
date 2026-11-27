@@ -2,6 +2,23 @@
 
 > **To resume**: read this file, then see the [Roadmap](README.md#roadmap) in the main README for pending work.
 
+## 2026-11-27: shared manifest discovery and CLI help
+
+Eval, problem build, and problem check now share validated manifest discovery. Hidden
+directories and `_codebases/` are excluded; other problem directories must contain readable,
+valid `task.json` metadata. Omitted `set` still defaults to `reported` per problems §4.
+Unknown explicit IDs fail before processing any selected problem. Check also fails when
+`workspace/` is absent or is not a directory. `aiw --help` and `aiw -h` print usage and exit 0.
+
+Regression coverage is in `packages/runner/test/problems-manifest.test.ts`; use root
+`npm test` and `npm run typecheck`. Typecheck passed in the scratch clone. Root `npm test`
+was blocked by sandbox `listen EPERM` in the tsx launcher; a direct Node test run passed
+15 manifest/build/check cases, with six CLI subprocess cases blocked by `spawnSync EPERM`.
+The landing environment must rerun the full suite and CLI cases.
+
+This change covers discovery and help only; the existing
+clean-base test command and self-check evidence behavior remain for their assigned steps.
+
 ## 2026-11-14 (later): L2–L5 landed on PR #5; start here
 
 **State:** branch `dot/procedural-selection-20261113`, head `daef1af`, pushed; draft PR #5 against

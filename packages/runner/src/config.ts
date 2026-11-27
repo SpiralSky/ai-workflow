@@ -1,3 +1,4 @@
+import { assertKnownProblemIds, type ProblemSummary } from "./problems/manifest.ts";
 import { isDecisionsModel, PRICE_TABLE } from "@aiw/llm";
 import { validateClassifierPolicy } from "@aiw/core";
 /**
@@ -85,7 +86,7 @@ export function expandModes(modes: string): string[] {
  */
 export function selectProblems(
   selector: string,
-  availableProblems: Array<{ id: string; size: string; set: string }>,
+  availableProblems: ProblemSummary[],
 ): string[] {
   switch (selector) {
     case "all":
@@ -100,7 +101,9 @@ export function selectProblems(
       return availableProblems.filter((p) => p.size === "smoke").map((p) => p.id);
     default:
       // Comma-separated explicit ids
-      return selector.split(",").map((s) => s.trim()).filter(Boolean);
+      const ids = selector.split(",").map((s) => s.trim()).filter(Boolean);
+      assertKnownProblemIds(ids, availableProblems);
+      return ids;
   }
 }
 
@@ -210,7 +213,7 @@ export const DEFAULT_BRANCH_CONFIG = {
  */
 export function resolveConfig(
   flags: EvalFlags,
-  availableProblems: Array<{ id: string; size: string; set: string }>,
+  availableProblems: ProblemSummary[],
 ): RunConfig {
   const concurrency = flags.concurrency ?? DEFAULT_CONCURRENCY;
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new Error("concurrency must be a positive integer");

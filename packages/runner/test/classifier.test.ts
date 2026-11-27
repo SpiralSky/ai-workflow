@@ -19,17 +19,19 @@ import { frameworkLaunch } from "../src/framework-launch.ts";
 const request = { instruction: "read file", candidates: [{ id: "c0", name: "read", whenToUse: "read file" }] };
 const base = { problems: "x", mode: "orchestrate[rerank=classifier]", tools: "S", reps: 1, model: "deepseek/deepseek-v4-flash", temperature: 0, budget: 1, full: false, branchContext: "trace", secondaryCap: 4, classifierModel: "typesafe/jev-1.14", classifierThreshold: 0.8 } satisfies EvalFlags;
 
+const available = [{ id: "x", size: "small", set: "reported" }];
+
 test("classifier config is explicit, pinned, host-only and cannot mix incompatible accounting", () => {
-  const config = resolveConfig(base, []);
+  const config = resolveConfig(base, available);
   const launch = frameworkLaunch(config.frameworks[0], config);
   assert.equal(launch.network, "none"); assert.ok(launch.executorArgs.includes("--classifier-model"));
   assert.doesNotMatch(JSON.stringify(launch), /https:|api-key|base-url/);
   for (const override of [{ classifierModel: undefined }, { classifierThreshold: undefined }, { classifierModel: "generic/chat" }, { classifierThreshold: 0.5 }, { mode: "orchestrate" }]) {
-    assert.throws(() => resolveConfig({ ...base, ...override }, []));
+    assert.throws(() => resolveConfig({ ...base, ...override }, available));
   }
   assert.throws(() => frameworkLaunch(config.frameworks[0], { ...config, provider: "deepseek" }));
   assert.throws(() => frameworkLaunch(config.frameworks[0], { ...config, provider: "chatgpt" }));
-  assert.equal(resolveConfig({ ...base, mode: "orchestrate", classifierModel: undefined, classifierThreshold: undefined }, []).classifier, undefined);
+  assert.equal(resolveConfig({ ...base, mode: "orchestrate", classifierModel: undefined, classifierThreshold: undefined }, available).classifier, undefined);
 });
 async function fixture(classifier: DecisionsClient, early = false) {
   const client = new Client({ name: "host", version: "1" }, { capabilities: { experimental: { "aiw/classifier/classify": {} } } });

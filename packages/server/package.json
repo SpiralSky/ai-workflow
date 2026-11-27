@@ -17,7 +17,7 @@
     "@aiw/llm": "*"
   },
   "scripts": {
-    "test": "tsx --test test/*.test.ts",
+    "test": "node --import tsx --test test/*.test.ts",
     "build": "node build.mjs"
   }
 }

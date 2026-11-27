@@ -10,6 +10,6 @@
     "jose": "^6.2.13"
   },
   "scripts": {
-    "test": "tsx --test test/*.test.ts"
+    "test": "node --import tsx --test test/*.test.ts"
   }
 }
