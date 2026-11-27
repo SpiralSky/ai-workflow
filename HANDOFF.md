@@ -36,10 +36,11 @@ Eval, build and check share manifest discovery. It excludes support directories 
 `_codebases` and rejects invalid manifests and unknown IDs. Large workspace materialization
 requires successful, nonempty clean-base discovery with `-s tests` (65 tests for fulfil).
 The self-check keeps grading artifacts outside the fixture and records a passing
-`.selfcheck.json` tied to the workspace, checks, reference and Docker image ID.
+`.selfcheck.json` tied to the workspace, checks, reference and container image ID.
 Pilot/full runs and any run selecting a reported fixture require current matching evidence.
 See the [experiment guide](experiments/README.md#fixture-verification) for local fixture coverage
-and live admission. Docker needs daemon access and a repository-root build context.
+and live admission. Docker is the default. For rootless Podman, set `ENGINE=podman` and use the
+same engine for admission and evaluation. Both build from the repository root.
 [Paid evaluation](README.md#paid-evaluation-and-reports) has separate credentials and budget setup.
 
 Integration verification in the scratch clone used Node 22.22.2, npm 10.9.7 and
@@ -59,7 +60,7 @@ in Steward's landing environment.
 
 ## Outstanding requirements and owner decisions
 
-- Live Docker admission still needs to run for L1–L5. The independent review informed P0's
+- Live container admission still needs to run for L1–L5. The independent review informed P0's
   stronger L2–L5 grading. L4's CLI refund display and L5's legacy-refund replay behavior
   remain open questions outside those grading changes.
 - The owner still decides whether `renameSymbol` should update statically identifiable

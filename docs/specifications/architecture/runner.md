@@ -15,7 +15,7 @@
 | `scheduler.ts` | Job queue, concurrency, budget stop, run status | §6.5 |
 | `job.ts` | One job attempt end to end | §6 |
 | `loop.ts` | Main-session model loop | §5.6, §5.7 |
-| `container.ts` | Docker image build/inspect, start, exec, cp, kill | §6.4 |
+| `container.ts` | Container image build/inspect, start, exec, cp, kill | §6.4 |
 | `mcp.ts` | MCP client to the in-container server | §6.4 |
 | `grade.ts` | Diff and fresh-container grading | §6.4 |
 | `rundir.ts` | Run directory writer | §7 |
@@ -82,6 +82,12 @@ start container ─▶ start server (docker exec -i) ─▶ MCP initialize + too
 ```
 
 ### 4.1 Container
+
+The runner uses Docker by default and accepts `ENGINE=podman` for rootless Podman.
+Podman uses `localhost/` local image tags and no pulls for job and grading runs. It uses
+`--userns=host` to map the caller to container UID 0, with a private `:Z` label for
+the writable `/out` bind and a shared `:z` label for the read-only server bundle.
+The selected engine also handles the exec, copy and cleanup commands.
 
 `docker run -d --network <none|aiw-job-<id>> --mount type=bind,src=<jobdir>,dst=/out
 --mount type=bind,src=<server-bundle>,dst=/opt/aiw/bundle,readonly <problem-image> sleep infinity`.

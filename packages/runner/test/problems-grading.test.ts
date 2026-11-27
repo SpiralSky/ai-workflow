@@ -79,3 +79,40 @@ for (const error of [{ code: "ENOENT" }, { code: 125 }, { code: 1, stderr: "Erro
     await assert.rejects(f.grade(), /Grading infrastructure failed while applying patch/);
   });
 }
+
+test("Podman replays and cleans up the pinned image offline", async (t) => {
+  const previous = process.env.ENGINE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ENGINE;
+    else process.env.ENGINE = previous;
+  });
+  process.env.ENGINE = "podman";
+  const f = await fixture(t, { code: 1, stderr: "assertion failed\nAIW_CHECK_EXIT:1\n" });
+  assert.equal((await f.grade()).reason, "checks");
+  const engineCalls = f.calls.filter(([command]) => command !== "git" && command !== "find");
+  assert.ok(engineCalls.every(([command]) => command === "podman"));
+  assert.deepEqual(engineCalls.map((args) => args[1]), ["cp", "run", "cp", "cp", "exec", "exec", "rm"]);
+  assert.deepEqual(engineCalls[1], [
+    "podman", "run", "-d", "--pull=never", "--userns=host", "--network", "none", image, "sleep", "infinity",
+  ]);
+  assert.deepEqual(engineCalls.at(-1), ["podman", "rm", "-f", "grading-container"]);
+});
+
+test("Podman engine diagnostics override an exit 1 fixture completion marker", async (t) => {
+  const previous = process.env.ENGINE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ENGINE;
+    else process.env.ENGINE = previous;
+  });
+  process.env.ENGINE = "podman";
+  for (const output of [
+    "Cannot connect to Podman",
+    "Error: crun: OCI runtime error",
+    "Error: initializing storage: database configuration mismatch",
+    "Error: no container with name or ID grading-container found",
+  ]) {
+    const f = await fixture(t, { code: 1, stderr: `${output}\nAIW_CHECK_EXIT:1\n` });
+    await assert.rejects(f.grade(), /Grading infrastructure failed while executing checks/);
+    assert.deepEqual(f.calls.at(-1), ["podman", "rm", "-f", "grading-container"]);
+  }
+});

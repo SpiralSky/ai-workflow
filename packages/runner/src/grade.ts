@@ -9,7 +9,7 @@ import { cp, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-import { problemImageRef, type Container } from "./container.ts";
+import { containerEngine, containerRunOptions, isContainerInfrastructureFailure, problemImageRef, type Container } from "./container.ts";
 
 const execFile = promisify(_execFile);
 
@@ -18,16 +18,14 @@ export type GradingCommand = (command: string, args: string[], options?: { cwd?:
 
 /** Only an ordinary check/patch rejection is an expected fixture failure. */
 function expectedRejection(error: unknown): boolean {
-  const e = error as { code?: unknown; signal?: unknown; killed?: boolean; stdout?: string; stderr?: string; message?: string };
-  const detail = `${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message ?? ""}`;
-  return e.code === 1 && !e.signal && !e.killed &&
-    !/Cannot connect to the Docker daemon|Is the docker daemon running|error during connect|permission denied.*docker|Error response from daemon|No such container|OCI runtime|container .* is not running/i.test(detail);
+  const e = error as { code?: unknown; signal?: unknown; killed?: boolean };
+  return e.code === 1 && !e.signal && !e.killed && !isContainerInfrastructureFailure(error);
 }
 
 /** Build the offline grading container command using the shared case-preserving image reference. */
-export function gradingContainerArgs(problem: string, imageId?: string): string[] {
+export function gradingContainerArgs(problem: string, imageId?: string, engine = containerEngine()): string[] {
   if (imageId !== undefined && !/^sha256:[a-f0-9]{64}$/.test(imageId)) throw new Error("grading requires an immutable observed image ID");
-  return ["run", "-d", "--network", "none", imageId ?? problemImageRef(problem), "sleep", "infinity"];
+  return ["run", "-d", ...containerRunOptions(engine), "--network", "none", imageId ?? problemImageRef(problem, engine), "sleep", "infinity"];
 }
 
 /** Grading result. */
@@ -56,13 +54,14 @@ export async function gradeJob(
   run: GradingCommand = execFile,
 ): Promise<GradeResult> {
   if (imageId !== undefined && !/^sha256:[a-f0-9]{64}$/.test(imageId)) throw new Error("grading image must be an immutable sha256 ID");
+  const engine = containerEngine();
   const tmp = await mkdtemp(join(tmpdir(), "aiw-grade-"));
   const afterDir = join(tmp, "after");
   let gradeId: string | undefined;
 
   try {
     // 1. Copy /work from container to afterDir
-    await run("docker", ["cp", `${ctr.id}:/work`, afterDir]);
+    await run(engine, ["cp", `${ctr.id}:/work`, afterDir]);
 
     // Pre-delete excluded dirs/files from afterDir before diffing
     await rm(join(afterDir, ".git"), { recursive: true, force: true });
@@ -111,18 +110,18 @@ export async function gradeJob(
     await writeFile(diffPatchPath, diffOutput);
 
     // 3. Start fresh grading container (network none, same image)
-    const { stdout: runOut } = await run("docker", gradingContainerArgs(ctr.problem, imageId));
+    const { stdout: runOut } = await run(engine, gradingContainerArgs(ctr.problem, imageId, engine));
     gradeId = runOut.trim();
 
     // 4. Copy diff.patch and checks/ into the fresh container
-    await run("docker", ["cp", diffPatchPath, `${gradeId}:/tmp/diff.patch`]);
-    await run("docker", ["cp", `${join(problemDir, "checks")}/.`, `${gradeId}:/tmp/checks`]);
+    await run(engine, ["cp", diffPatchPath, `${gradeId}:/tmp/diff.patch`]);
+    await run(engine, ["cp", `${join(problemDir, "checks")}/.`, `${gradeId}:/tmp/checks`]);
 
     // 5. Apply the patch if non-empty
     const diffStat = await stat(diffPatchPath);
     if (diffStat.size > 0) {
       try {
-        await run("docker", [
+        await run(engine, [
           "exec",
           gradeId,
           "sh",
@@ -134,14 +133,14 @@ export async function gradeJob(
         if (!expectedRejection(error) || !/(?:^|\n)AIW_PATCH_EXIT:1\n$/.test(stderr)) {
           throw new Error("Grading infrastructure failed while applying patch", { cause: error });
         }
-        await run("docker", ["rm", "-f", gradeId]).catch(() => void 0);
+        await run(engine, ["rm", "-f", gradeId]).catch(() => void 0);
         gradeId = undefined;
         return { pass: false, reason: "patch-failed" };
       }
     }
 
     // 6. Copy checks/ directory into /work/ so check.sh lands at /work/checks/check.sh
-    await run("docker", [
+    await run(engine, [
       "exec",
       gradeId,
       "sh",
@@ -155,7 +154,7 @@ export async function gradeJob(
     let checkExitCode = 0;
     try {
       const { stdout: cOut, stderr: cErr } = await run(
-        "docker",
+        engine,
         ["exec", gradeId, "sh", "-c", 'cd /work && timeout 120 sh checks/check.sh; status=$?; printf "\\nAIW_CHECK_EXIT:%s\\n" "$status" >&2; exit "$status"'],
         { maxBuffer: 10 * 1024 * 1024 },
       );
@@ -172,7 +171,7 @@ export async function gradeJob(
     await writeFile(checkLogPath, checkOutput);
 
     // 8. Cleanup grading container and tmp dir
-    await run("docker", ["rm", "-f", gradeId]).catch(() => void 0);
+    await run(engine, ["rm", "-f", gradeId]).catch(() => void 0);
     gradeId = undefined;
     await rm(tmp, { recursive: true, force: true });
 
@@ -184,7 +183,7 @@ export async function gradeJob(
   } finally {
     // Always clean up on failure
     if (gradeId) {
-      await run("docker", ["rm", "-f", gradeId]).catch(() => void 0);
+      await run(engine, ["rm", "-f", gradeId]).catch(() => void 0);
     }
     await rm(tmp, { recursive: true, force: true }).catch(() => void 0);
   }

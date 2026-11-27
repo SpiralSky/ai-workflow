@@ -6,7 +6,7 @@ import { readFileSync, readdirSync, lstatSync } from "node:fs";
 import { join, resolve, relative, isAbsolute, sep } from "node:path";
 import { hotPathCatalogFingerprint, HOT_PATH_PROMPT_KEY, parseFrameworkVariant, DEFAULT_TRACE_LIMITS } from "@aiw/core";
 import { canonicalJSON } from "@aiw/telemetry";
-import { problemImageRef } from "./container.ts";
+import { containerEngine, normalizeImageId, problemImageRef } from "./container.ts";
 import { gitProvenance } from "./config.ts";
 import type { MCPSession } from "./mcp.ts";
 import type { Provenance, RunConfig } from "./types.ts";
@@ -60,19 +60,23 @@ export function bundleHash(root: string): string { return hashTree(join(root, "p
 export function problemHash(dir: string): string {
   return hashTree(dir, (p) => p === "reference" || p === ".selfcheck.json" || p === ".dockerignore" || p.split("/").includes("__pycache__") || p.endsWith(".pyc"));
 }
-/** Versioned Docker self-check inputs; bookkeeping and timing never enter this identity. */
+/** Versioned container self-check inputs; bookkeeping and timing never enter this identity. */
 export function selfCheckIdentity(dir: string, imageId: string) {
-  if (!IMAGE.test(imageId)) throw new Error("self-check requires an immutable Docker image ID");
+  if (!IMAGE.test(imageId)) throw new Error("self-check requires an immutable container image ID");
   return { version: 1, problemHash: problemHash(dir), workspaceHash: hashTree(join(dir, "workspace")),
     checksHash: hashTree(join(dir, "checks")), referenceHash: hashTree(join(dir, "reference")), imageId };
 }
 /** Resolve the locally selected grading environment without rebuilding or pulling an image. */
-export function inspectProblemImage(problem: string): string {
-  const image = execFileSync("docker", ["image", "inspect", "--format", "{{.Id}}", problemImageRef(problem)], { encoding: "utf8" }).trim();
-  if (!IMAGE.test(image)) throw new Error("problem image did not report an immutable Docker image ID");
+export function inspectProblemImage(problem: string,
+  run: (command: string, args: string[], options: { encoding: "utf8" }) => string = execFileSync,
+): string {
+  const engine = containerEngine();
+  const output = run(engine, ["image", "inspect", "--format", "{{.Id}}", problemImageRef(problem, engine)], { encoding: "utf8" });
+  const image = normalizeImageId(engine, output.trim());
+  if (!image) throw new Error("problem image did not report an immutable image ID");
   return image;
 }
-/** Require current passing Docker evidence; legacy or incomplete records need a new check. */
+/** Require current passing container evidence; legacy or incomplete records need a new check. */
 export function requireSelfCheck(dir: string, id: string, imageIdentity: (id: string) => string = inspectProblemImage): string {
   try {
     const record = JSON.parse(readFileSync(join(dir, ".selfcheck.json"), "utf8"));
@@ -81,7 +85,7 @@ export function requireSelfCheck(dir: string, id: string, imageIdentity: (id: st
     if (canonicalJSON(record.identity) !== canonicalJSON(current)) throw new Error("identity is stale or mismatched");
     return current.imageId;
   } catch (cause) {
-    throw new Error(`problem ${id}: current passing Docker self-check required; run aiw problems check ${id}`, { cause });
+    throw new Error(`problem ${id}: current passing container self-check required; run aiw problems check ${id}`, { cause });
   }
 }
 /** Require the packaged portable artifact to match source before any evaluation may start. */
@@ -130,10 +134,13 @@ export function verifyStaticProvenance(root: string, config: RunConfig, provenan
   if (admitted) requireSelfCheck(dir, problem, () => admitted);
 }
 /** Read the immutable image ID actually used by this container, never a mutable tag. */
-export async function inspectContainerImage(containerId: string): Promise<string> {
-  const { stdout } = await promisify(execFile)("docker", ["inspect", "--format", "{{.Image}}", containerId]);
-  const image = stdout.trim();
-  if (!IMAGE.test(image)) throw new Error("container did not report an immutable image ID");
+export async function inspectContainerImage(containerId: string,
+  run: (command: string, args: string[]) => Promise<{ stdout: string }> = promisify(execFile),
+): Promise<string> {
+  const engine = containerEngine();
+  const { stdout } = await run(engine, ["inspect", "--format", "{{.Image}}", containerId]);
+  const image = normalizeImageId(engine, stdout.trim());
+  if (!image) throw new Error("container did not report an immutable image ID");
   return image;
 }
 /** Record observed framework/image identity before a model request; inconsistent repetitions fail closed. */

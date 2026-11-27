@@ -340,7 +340,7 @@ Each job logs **both**:
 
 ### 6.4 Reproducibility and grading
 
-Each job's environment is a **Docker container** built from a fixed image, so every job starts
+Each job's environment is a **container** built from a fixed image with Docker or Podman, so every job starts
 from an identical environment (same files, toolchain versions, dependencies). The purpose is
 reproducibility of experiments, **not** security isolation; branch programs are isolated separately (branching-framework §5.2) and
 the container is the outer boundary.
@@ -348,7 +348,7 @@ the container is the outer boundary.
 **Tools execute inside the container**, served by an MCP tool server running there, so the agent acts
 as if it were running in the container itself. Framework tools that run code (e.g. `branch`) also
 run in the container. The model loop can run either on the host or, with the whole experiment set,
-inside Docker; both are acceptable. In either case API keys are passed in at runtime, never baked
+inside a container; both are acceptable. In either case API keys are passed in at runtime, never baked
 into the image, and model latency and tool time are measured separately.
 
 **Grading runs in a fresh container**, never the job's own:
@@ -460,7 +460,7 @@ format, not the other way round.
 | Limits: per-problem turn limits, secondary turn cap, branch trace settings | yes |
 | Tool tier (tools §3.4) | yes |
 | Framework switches: `rerank`, `hotPaths`, executor interface (part of the framework id) | yes |
-| Docker image digest per problem | yes |
+| Immutable image ID per problem | yes |
 | Runner version and run format version | yes |
 | Problem set: problem ids and a hash of each task folder | no — runs may cover different problems; a problem present in several runs must have the same hash |
 

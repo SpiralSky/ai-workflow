@@ -4,8 +4,16 @@ set -euo pipefail
 
 usage() {
   printf '%s\n' 'Usage: npm run check:admission -- [--dry-run] [<problem-id> ...]' \
-    'No IDs: check all problems. Requires npm ci, Docker build/network/socket access; no model account.'
+    'No IDs: check all problems. Requires npm ci, Docker or Podman, and build-time network access; no model account.' \
+    'ENGINE=docker (default) or ENGINE=podman.'
 }
+
+engine="${ENGINE-docker}"
+case "$engine" in
+  docker) base_image=aiw-base:latest ;;
+  podman) base_image=localhost/aiw-base:latest ;;
+  *) printf 'Invalid ENGINE %q; expected docker or podman\n' "$engine" >&2; exit 2 ;;
+esac
 
 dry_run=false
 ids=()
@@ -36,8 +44,8 @@ if ! "$dry_run"; then
     printf '%s\n' 'Missing Node dependencies: run npm ci at the repository root.' >&2
     exit 1
   fi
-  # Fail early with Docker's actual context/socket diagnostic, before building anything.
-  docker info > /dev/null
+  # Surface the selected engine's configuration or connection diagnostic.
+  "$engine" info > /dev/null
 fi
-run docker build -t aiw-base:latest -f experiments/docker/aiw-base/Dockerfile .
-run node --import tsx packages/runner/src/cli.ts problems check "${ids[@]}"
+run "$engine" build -t "$base_image" -f experiments/docker/aiw-base/Dockerfile .
+run env "ENGINE=$engine" node --import tsx packages/runner/src/cli.ts problems check "${ids[@]}"

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { DEFAULT_BRANCH_CONFIG, gitProvenance } from "../src/config.ts";
-import { collectStaticProvenance, verifyStaticProvenance, hashText, hashTree, problemHash, attestJob, assertCompleteProvenance, inspectContainerImage, selfCheckIdentity } from "../src/provenance.ts";
+import { collectStaticProvenance, verifyStaticProvenance, hashText, hashTree, problemHash, attestJob, assertCompleteProvenance, inspectContainerImage, inspectProblemImage, selfCheckIdentity } from "../src/provenance.ts";
 import { gradeJob } from "../src/grade.ts";
 import type { RunConfig, Provenance } from "../src/types.ts";
 import type { MCPSession } from "../src/mcp.ts";
@@ -146,6 +146,28 @@ test("Docker inspection records actual immutable ID and grading pins it (stub ex
   } finally { process.env.PATH = before; }
 });
 
+test("Podman inspection normalizes bare local and running image IDs", async (t) => {
+  const previous = process.env.ENGINE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ENGINE;
+    else process.env.ENGINE = previous;
+  });
+  process.env.ENGINE = "podman";
+  assert.equal(inspectProblemImage("L3-import-cycle", (command, args) => {
+    assert.equal(command, "podman");
+    assert.deepEqual(args, ["image", "inspect", "--format", "{{.Id}}", "localhost/aiw-problem:L3-import-cycle"]);
+    return `${digest}\n`;
+  }), image);
+  assert.equal(await inspectContainerImage("container-fixture", async (command, args) => {
+    assert.equal(command, "podman");
+    assert.deepEqual(args, ["inspect", "--format", "{{.Image}}", "container-fixture"]);
+    return { stdout: `${digest}\n` };
+  }), image);
+  await assert.rejects(inspectContainerImage("container-fixture", async () => ({ stdout: "short-id" })), /immutable image ID/);
+  process.env.ENGINE = "docker";
+  assert.throws(() => inspectProblemImage("L3-import-cycle", () => digest), /immutable image ID/);
+});
+
 test("a successful mocked attempt cannot finalize a pending-attestation run", async (t) => {
   const { root, config, provenance } = fixture(t);
   const { runScheduler } = await import("../src/scheduler.ts");
@@ -234,11 +256,11 @@ for (const kind of ["dev", "pilot", "full"] as const) {
         put("experiments/problems/p/.selfcheck.json", "malformed");
         assert.doesNotThrow(collect);
       } else {
-        assert.throws(collect, /passing Docker self-check required/);
+        assert.throws(collect, /passing container self-check required/);
         for (const record of ["malformed", "null", JSON.stringify({ pass: true, taskHash: digest }),
           JSON.stringify({ pass: false, identity: selfCheckIdentity(dir, image) })]) {
           put("experiments/problems/p/.selfcheck.json", record);
-          assert.throws(collect, /passing Docker self-check required/);
+          assert.throws(collect, /passing container self-check required/);
         }
       }
       put("experiments/problems/p/.selfcheck.json", JSON.stringify({ pass: true, identity: selfCheckIdentity(dir, image) }));
@@ -255,7 +277,7 @@ for (const path of ["workspace/main.py", "checks/check.sh", "reference/solution.
     put("experiments/problems/p/reference/solution.patch", "reference");
     put("experiments/problems/p/.selfcheck.json", JSON.stringify({ pass: true, identity: selfCheckIdentity(dir, image) }));
     put(`experiments/problems/p/${path}`, "changed");
-    assert.throws(() => collectStaticProvenance(root, config, base, () => {}, () => image), /passing Docker self-check required/);
+    assert.throws(() => collectStaticProvenance(root, config, base, () => {}, () => image), /passing container self-check required/);
   });
 }
 
@@ -266,7 +288,7 @@ test("reported admission rejects changed or unavailable Docker environments", (t
   put("experiments/problems/p/reference/solution.patch", "reference");
   put("experiments/problems/p/.selfcheck.json", JSON.stringify({ pass: true, identity: selfCheckIdentity(dir, image) }));
   for (const resolve of [() => `sha256:${"b".repeat(64)}`, () => "mutable:tag", () => { throw new Error("Docker unavailable"); }]) {
-    assert.throws(() => collectStaticProvenance(root, config, base, () => {}, resolve), /passing Docker self-check required/);
+    assert.throws(() => collectStaticProvenance(root, config, base, () => {}, resolve), /passing container self-check required/);
   }
 });
 
@@ -283,5 +305,5 @@ test("selecting a reported problem requires admission for the entire dev run", (
   put("experiments/problems/q/workspace/main.py", "source");
   put("experiments/problems/q/checks/check.sh", "checks");
   config.problems.push("q");
-  assert.throws(() => collectStaticProvenance(root, config, base, () => {}, () => image), /problem p: current passing Docker self-check required/);
+  assert.throws(() => collectStaticProvenance(root, config, base, () => {}, () => image), /problem p: current passing container self-check required/);
 });
