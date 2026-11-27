@@ -5,13 +5,14 @@
 
 import { execFile as _execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { readdir, readFile, rm, stat, writeFile, lstat, cp, mkdtemp, rename } from "node:fs/promises";
+import { readdir, readFile, rm, stat, writeFile, lstat, cp, mkdir, mkdtemp, rename } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute, sep } from "node:path";
 import { loadProblemManifests, assertKnownProblemIds } from "./manifest.ts";
 import { tmpdir } from "node:os";
 import { canonicalJSON } from "@aiw/telemetry";
 import { inspectContainerImage, selfCheckIdentity } from "../provenance.ts";
-import { buildImage, startContainer, removeContainer } from "../container.ts";
+import { buildImage, startContainer, removeContainer, containerEngine, containerRunOptions,
+  isContainerInfrastructureFailure, localImageRef, type ContainerEngine } from "../container.ts";
 import { gradeJob, type GradingCommand } from "../grade.ts";
 
 const execFile = promisify(_execFile);
@@ -95,13 +96,17 @@ export async function applyProblemOverlay(overlayDir: string, workspaceDir: stri
   for (const target of targets) await rm(target, { recursive: true, force: true });
 }
 
-/** Verify the clean base in Docker; infrastructure failures are distinct from fixture failures. */
-async function verifyCodebase(codebaseDir: string, run: GradingCommand): Promise<void> {
+/** Verify the clean base in a container; infrastructure failures are distinct from fixture failures. */
+async function verifyCodebase(codebaseDir: string, engine: ContainerEngine, run: GradingCommand): Promise<void> {
+  const podman = engine === "podman";
+  const runOptions = podman ? containerRunOptions(engine) : ["--pull=never"];
+  const baseImage = localImageRef(engine, "aiw-base:latest");
+  const mount = `${resolve(codebaseDir)}:/work:ro${podman ? ",z" : ""}`;
   let output: string;
   try {
-    const result = await run("docker", [
-      "run", "--rm", "--pull=never", "-v", `${resolve(codebaseDir)}:/work:ro`,
-      "-w", "/work", "-e", "PYTHONDONTWRITEBYTECODE=1", "aiw-base:latest",
+    const result = await run(engine, [
+      "run", "--rm", ...runOptions, "-v", mount,
+      "-w", "/work", "-e", "PYTHONDONTWRITEBYTECODE=1", baseImage,
       "python", "-m", "unittest", "discover", "-s", "tests",
     ], { maxBuffer: 10 * 1024 * 1024 });
     // unittest normally writes its summary to stderr, not stdout.
@@ -109,10 +114,9 @@ async function verifyCodebase(codebaseDir: string, run: GradingCommand): Promise
   } catch (cause) {
     const error = cause as Error & { code?: string | number; stdout?: string; stderr?: string };
     const detail = `${error.stdout ?? ""}\n${error.stderr ?? ""}\n${error.message}`;
-    const unavailable = ["ENOENT", "EACCES", "EPERM", 125].includes(error.code ?? "") ||
-      /No such image|Unable to find image|Cannot connect to the Docker daemon|Is the docker daemon running|error during connect|permission denied.*docker\.sock|permission denied while trying to connect to the [Dd]ocker|Error response from daemon/i.test(detail);
-    throw new Error(unavailable
-      ? `Docker unavailable while verifying codebase ${codebaseDir}: ${detail.trim()}`
+    const engineName = engine === "podman" ? "Podman" : "Docker";
+    throw new Error(isContainerInfrastructureFailure(cause)
+      ? `${engineName} unavailable while verifying codebase ${codebaseDir}: ${detail.trim()}`
       : `Clean codebase tests failed for ${codebaseDir}: ${detail.trim()}`, { cause });
   }
   const summaries = [...output.matchAll(/^Ran (\d+) tests? in .+$/gm)];
@@ -197,6 +201,7 @@ export async function buildProblems(problemIds: string[], problemsDir: string, r
   if (!manifests.length) throw new Error("No problems found in registry");
   const ids = problemIds.length > 0 ? problemIds : manifests.map((task) => task.id);
 
+  const engine = containerEngine();
   const verifiedCodebases = new Set<string>();
 
   for (const id of ids) {
@@ -211,7 +216,7 @@ export async function buildProblems(problemIds: string[], problemsDir: string, r
       const codebaseDir = join(problemsDir, "_codebases", cb);
 
       if (!verifiedCodebases.has(codebaseDir)) {
-        await verifyCodebase(codebaseDir, run);
+        await verifyCodebase(codebaseDir, engine, run);
         verifiedCodebases.add(codebaseDir);
       }
       await materializeWorkspace(codebaseDir, problemDir);
@@ -239,6 +244,7 @@ export async function checkProblems(problemIds: string[], problemsDir: string,
   assertKnownProblemIds(problemIds, manifests);
   if (!manifests.length) throw new Error("No problems found in registry");
   const ids = problemIds.length > 0 ? problemIds : manifests.map((task) => task.id);
+  const engine = containerEngine();
   const failures: string[] = [];
 
   for (const id of ids) {
@@ -247,8 +253,13 @@ export async function checkProblems(problemIds: string[], problemsDir: string,
 
     // Rechecking revokes evidence before workspace validation or any fallible build operation.
     await rm(join(problemDir, ".selfcheck.json"), { force: true });
-    const jobDir = await mkdtemp(join(tmpdir(), "aiw-selfcheck-"));
+    const checkDir = await mkdtemp(join(tmpdir(), "aiw-selfcheck-"));
     try {
+      // Use separate sources for the private output label and shared read-only bundle label.
+      const jobDir = join(checkDir, "out");
+      const bundleDir = join(checkDir, "bundle");
+      await mkdir(jobDir);
+      await mkdir(bundleDir);
       // Every admission rebuilds its workspace, including clean-base verification for large tasks.
       await deps.buildProblems([id], problemsDir);
       await requireWorkspace(id, problemDir);
@@ -267,7 +278,7 @@ export async function checkProblems(problemIds: string[], problemsDir: string,
       }
 
       // Step 2: empty diff — expect fail
-      const ctr2 = await deps.startContainer(id, jobDir, jobDir, undefined, undefined, imageId);
+      const ctr2 = await deps.startContainer(id, jobDir, bundleDir, undefined, undefined, imageId);
       try {
         const emptyResult = await deps.gradeJob(ctr2, problemDir, jobDir, await observeImage(ctr2.id));
         if (emptyResult.pass || emptyResult.reason !== "checks") {
@@ -281,10 +292,10 @@ export async function checkProblems(problemIds: string[], problemsDir: string,
       const solutionPatch = join(problemDir, "reference", "solution.patch");
       const step3Start = Date.now();
 
-      const ctr3 = await deps.startContainer(id, jobDir, jobDir, undefined, undefined, imageId);
+      const ctr3 = await deps.startContainer(id, jobDir, bundleDir, undefined, undefined, imageId);
       try {
-        await deps.execFile("docker", ["cp", solutionPatch, `${ctr3.id}:/tmp/solution.patch`]);
-        await deps.execFile("docker", [
+        await deps.execFile(engine, ["cp", solutionPatch, `${ctr3.id}:/tmp/solution.patch`]);
+        await deps.execFile(engine, [
           "exec",
           ctr3.id,
           "sh",
@@ -308,10 +319,10 @@ export async function checkProblems(problemIds: string[], problemsDir: string,
 
       // Step 4: stability — 4 more runs of solution.patch
       for (let i = 0; i < 4; i++) {
-        const ctrN = await deps.startContainer(id, jobDir, jobDir, undefined, undefined, imageId);
+        const ctrN = await deps.startContainer(id, jobDir, bundleDir, undefined, undefined, imageId);
         try {
-          await deps.execFile("docker", ["cp", solutionPatch, `${ctrN.id}:/tmp/solution.patch`]);
-          await deps.execFile("docker", [
+          await deps.execFile(engine, ["cp", solutionPatch, `${ctrN.id}:/tmp/solution.patch`]);
+          await deps.execFile(engine, [
             "exec",
             ctrN.id,
             "sh",
@@ -377,7 +388,7 @@ export async function checkProblems(problemIds: string[], problemsDir: string,
       process.stderr.write(`[problems] ${id}: FAIL — ${e.message}\n`);
       failures.push(`${id}: ${e.message}`);
     } finally {
-      await rm(jobDir, { recursive: true, force: true });
+      await rm(checkDir, { recursive: true, force: true });
     }
   }
 

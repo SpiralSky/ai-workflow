@@ -40,7 +40,7 @@ mount them only for grading. Do not weaken checks to accommodate a candidate.
 
 **Identity:** commit framework changes before evaluation. Record revision, task/check/reference
 identity, grading environment, model/provider, renderer, arms and experiment configuration with
-results. Evaluation requires current matching Docker self-check evidence for pilot/full runs
+results. Evaluation requires current matching container self-check evidence for pilot/full runs
 and selections containing a reported fixture. See the [experiment guide](experiments/README.md#fixture-verification).
 
 ## Naming
@@ -93,7 +93,7 @@ From the repository root after `npm ci` (Node >=22.13):
   run `npm run build --workspace @aiw/server` before `npm run test:server`; include source
   and packaged checks. Package tests do not automatically rebuild dist.
 - Benchmark Python fixtures are outside package test discovery: use `npm run check:fixtures`
-  for local L1–L5 checks and `npm run check:admission` on a Docker-enabled machine for
+  for local L1–L5 checks and `npm run check:admission` on a host with Docker or rootless Podman for
   admission (see `experiments/README.md#fixture-verification`).
 
 Avoid stacking full workspace runs with the same file tests when the workspace run already

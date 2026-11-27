@@ -67,7 +67,7 @@ test("development builds without admission return the newly built immutable ID",
 
 test("a retagged image fails preflight but a previously admitted job retains its saved ID", async (t) => {
   const f = await fixture(t), saved = f.collect();
-  assert.throws(() => f.collect(() => otherImage), /current passing Docker self-check required/);
+  assert.throws(() => f.collect(() => otherImage), /current passing container self-check required/);
   assert.equal(await prepareJobImage(f.dir, "p", saved), image);
 });
 
@@ -77,17 +77,17 @@ test("editing or removing leak rules invalidates self-check evidence", async (t)
   const before = selfCheckIdentity(f.dir, image);
   await f.notes("---\nfixWords: [changed]\n---\n");
   assert.notDeepEqual(selfCheckIdentity(f.dir, image), before);
-  assert.throws(() => f.collect(), /current passing Docker self-check required/);
-  assert.throws(() => requireSelfCheck(f.dir, "p", () => image), /current passing Docker self-check required/);
+  assert.throws(() => f.collect(), /current passing container self-check required/);
+  assert.throws(() => requireSelfCheck(f.dir, "p", () => image), /current passing container self-check required/);
   await f.seed();
   await rm(join(f.dir, "reference/notes.md"));
-  assert.throws(() => requireSelfCheck(f.dir, "p", () => image), /current passing Docker self-check required/);
+  assert.throws(() => requireSelfCheck(f.dir, "p", () => image), /current passing container self-check required/);
 });
 
 test("revoked admission cannot be reused and mutable IDs cannot launch containers", async (t) => {
   const f = await fixture(t);
   await rm(join(f.dir, ".selfcheck.json"));
-  assert.throws(() => f.collect(), /current passing Docker self-check required/);
+  assert.throws(() => f.collect(), /current passing container self-check required/);
   await assert.rejects(startContainer("p", "/out", "/bundle", undefined, async () => {
     assert.fail("Docker must not be invoked for mutable identities");
   }, "aiw-problem:p"), /immutable image ID/);

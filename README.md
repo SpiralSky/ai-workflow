@@ -116,30 +116,40 @@ external venv use `AIW_VENV`. Local sidecar callers must pass that venv through 
 (the sidecar otherwise defaults to the container path `/opt/aiw/venv`). The explicit setup
 above preserves an existing venv; the workspace `setup:venv` script deletes and recreates it.
 
-### Fixtures and Docker admission
+### Fixtures and container admission
 
 Run these checks from the repository root:
 
 ```bash
 npm run check:fixtures                    # Python 3.12, Git and sh; all L1–L5
 npm run check:fixtures -- L1-rename-sku    # one affected fixture
-npm run check:admission -- --dry-run       # print the Docker and runner commands
-npm run check:admission                   # npm ci and Docker daemon access required
+npm run check:admission -- --dry-run       # print the build and self-check commands
+npm run check:admission                   # uses Docker by default
 ```
 
 The fixture check verifies the 65 clean-base tests, expected original failures, reference
-passes, and shortcut and prompt-leak rejection on disposable copies. Live Docker admission
+passes, and shortcut and prompt-leak rejection on disposable copies. Live admission
 builds the grading images and records matching fixture and image identity after a passing
 self-check. Neither command needs a model account.
 
+Docker is the default. On a Linux host with Podman, run as your regular user and check that
+`podman info` reports `rootless: true`. Local Podman runs without a daemon and needs no
+`DOCKER_HOST`. From the repository root:
+
+```bash
+npm ci
+ENGINE=podman npm run check:admission -- L3-import-cycle
+ENGINE=podman npm run check:admission -- L1-rename-sku L2-split-pricing L3-import-cycle L4-currency-param L5-refund-double-count
+```
+
 `aiw problems build <id>...` verifies the clean base before materializing workspaces from base
 plus overlay. It may replace workspace contents. See the
-[experiment guide](experiments/README.md#fixture-verification) for Docker setup, filtering,
+[experiment guide](experiments/README.md#fixture-verification) for engine setup, filtering,
 self-check evidence, and targeted benchmark test commands.
 
 ### Paid evaluation and reports
 
-Provider credentials are needed for model calls, not package tests or Docker admission.
+Provider credentials are needed for model calls, not package tests or fixture admission.
 For the implemented direct OpenAI provider, set `OPENAI_API_KEY` in your environment without
 committing it. `--provider deepseek --model deepseek-flash` uses `DEEPSEEK_API_KEY`;
 opt-in TypeSafe classifier calls need `TYPESAFE_API_KEY`. Record provider, model, renderer,

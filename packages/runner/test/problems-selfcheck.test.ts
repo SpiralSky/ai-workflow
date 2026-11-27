@@ -2,7 +2,7 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { buildProblems, checkProblems, type ProblemCheckDependencies } from "../src/problems/index.ts";
 import { problemHash, selfCheckIdentity } from "../src/provenance.ts";
 
@@ -23,7 +23,7 @@ test("self-check identity covers inputs while excluding generated evidence", asy
   assert.equal(problemHash(dir), original.problemHash);
   assert.notDeepEqual(selfCheckIdentity(dir, image), original);
   assert.notDeepEqual(selfCheckIdentity(dir, `sha256:${"b".repeat(64)}`), selfCheckIdentity(dir, image));
-  assert.throws(() => selfCheckIdentity(dir, "aiw-base:latest"), /immutable Docker image ID/);
+  assert.throws(() => selfCheckIdentity(dir, "aiw-base:latest"), /immutable container image ID/);
 });
 
 /** Disposable authored files and injectable Docker boundaries; no subprocesses or socket. */
@@ -44,8 +44,11 @@ async function checkerFixture(t: TestContext, large = false) {
   const outputs: string[] = [];
   const deps: Partial<ProblemCheckDependencies> = {
     buildImage: async () => { builds++; return image; },
-    startContainer: async (problem, jobDir, _bundle, _network, _run, imageId) => {
+    startContainer: async (problem, jobDir, bundle, _network, _run, imageId) => {
       assert.equal(imageId, image);
+      assert.notEqual(bundle, jobDir);
+      assert.equal(dirname(bundle), dirname(jobDir));
+      assert.ok((await stat(bundle)).isDirectory());
       outputs.push(jobDir);
       return { id: `container-${++next}`, problem, jobDir };
     },
@@ -120,6 +123,37 @@ test("large admission rebuilds from the clean base and overlay before constructi
   };
   await f.check();
   assert.equal(verifications, 1);
+  assert.equal(JSON.parse(await readFile(f.stamp, "utf8")).pass, true);
+});
+
+test("Podman self-check uses local base storage, shared read-only labeling, and Podman replay", async (t) => {
+  const previous = process.env.ENGINE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ENGINE;
+    else process.env.ENGINE = previous;
+  });
+  process.env.ENGINE = "podman";
+  const f = await checkerFixture(t, true);
+  const base = join(f.problems, "_codebases/base");
+  await mkdir(base, { recursive: true });
+  await writeFile(join(base, "main.py"), "clean base");
+  f.deps.buildProblems = (ids, root) => buildProblems(ids, root, async (engine, args) => {
+    assert.equal(engine, "podman");
+    assert.deepEqual(args, [
+      "run", "--rm", "--pull=never", "--userns=host", "-v", `${base}:/work:ro,z`,
+      "-w", "/work", "-e", "PYTHONDONTWRITEBYTECODE=1", "localhost/aiw-base:latest",
+      "python", "-m", "unittest", "discover", "-s", "tests",
+    ]);
+    return { stdout: "", stderr: "Ran 65 tests in 0.1s\nOK\n" };
+  });
+  const commands: string[] = [];
+  f.deps.execFile = async (engine, args) => {
+    assert.equal(engine, "podman");
+    commands.push(args[0]!);
+    return { stdout: "", stderr: "" };
+  };
+  await f.check();
+  assert.deepEqual(commands, Array.from({ length: 5 }, () => ["cp", "exec"]).flat());
   assert.equal(JSON.parse(await readFile(f.stamp, "utf8")).pass, true);
 });
 

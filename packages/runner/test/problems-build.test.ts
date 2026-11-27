@@ -11,7 +11,7 @@ const moduleURL = new URL("../src/problems/index.ts", import.meta.url).href;
 const success = "Ran 65 tests in 0.123s\n\nOK\n";
 
 /** Run the public builder with a process-local Docker stub and disposable authored inputs. */
-async function fixture(t: TestContext, output = success, exitCode = 0) {
+async function fixture(t: TestContext, output = success, exitCode = 0, engine = "docker") {
   const root = await mkdtemp(join(tmpdir(), "aiw-build-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const problems = join(root, "problems");
@@ -21,7 +21,7 @@ async function fixture(t: TestContext, output = success, exitCode = 0) {
   await mkdir(base, { recursive: true });
   await mkdir(bin);
   await writeFile(join(base, "base.py"), "clean base");
-  await writeFile(join(bin, "docker"), `#!${process.execPath}\n` +
+  await writeFile(join(bin, engine), `#!${process.execPath}\n` +
     `require('node:fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n` +
     `require('node:fs').writeSync(2, ${JSON.stringify(output)}); process.exit(${exitCode});\n`, { mode: 0o755 });
   const put = async (id: string, codebase = "fixture") => {
@@ -34,7 +34,7 @@ async function fixture(t: TestContext, output = success, exitCode = 0) {
   };
   const build = (ids: string[]) => execFile(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
     `import { buildProblems } from ${JSON.stringify(moduleURL)}; await buildProblems(${JSON.stringify(ids)}, ${JSON.stringify(problems)});`],
-    { env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` } });
+    { env: { ...process.env, ENGINE: engine, PATH: `${bin}:${process.env.PATH ?? ""}` } });
   const invocations = async () => (await readFile(calls, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as string[]);
   return { root, problems, base, put, build, invocations };
 }
@@ -83,6 +83,21 @@ for (const [label, output, code, message] of [
       if (code === 1 && output.includes("Ran ")) assert.doesNotMatch(error.message, /Docker unavailable/);
       return true;
     });
+    await assertPreserved(problem);
+  });
+}
+
+for (const [label, output, code, message] of [
+  ["connection", "Cannot connect to Podman. Error: dial unix /run/user/1000/podman/podman.sock: connect: permission denied", 1, /Podman unavailable/],
+  ["OCI runtime", "Error: OCI runtime error: crun: cannot start the container", 125, /Podman unavailable/],
+  ["storage", "Error: initializing storage: database configuration mismatch", 1, /Podman unavailable/],
+  ["image missing", 'Error: image "localhost/aiw-base:latest" not known', 1, /Podman unavailable/],
+  ["fixture failed", "Ran 65 tests in 0.1s\nFAILED (failures=1)", 1, /Clean codebase tests failed/],
+] as const) {
+  test(`Podman verification reports ${label} and preserves the workspace`, async (t) => {
+    const { put, build } = await fixture(t, output, code, "podman");
+    const problem = await put("one");
+    await assert.rejects(build(["one"]), message);
     await assertPreserved(problem);
   });
 }
