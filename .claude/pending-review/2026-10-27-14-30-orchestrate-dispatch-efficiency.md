@@ -2,7 +2,11 @@
 
 **Date:** 2026-10-27  
 **Step:** post-step-7 analysis (token cost comparison + do-call classification)  
-**Status:** pending
+**Status:** applied
+
+**Disposition (2026-11-27, reviewed at `2538812`):** Both requested dispatch rules are present in `packages/core/prompts/orchestrate.md`: conditional read/fix/test steps and reference passing for subsequent edits. The governing intent boundary is documented in `docs/specifications/features/orchestrate.md` §3.1; §11.3 retains measurement of remaining re-read overhead. This closes the proposal, without claiming a measured cost improvement.
+
+The original proposal below is retained as historical context. This disposition takes precedence over its pending language.
 
 ---
 

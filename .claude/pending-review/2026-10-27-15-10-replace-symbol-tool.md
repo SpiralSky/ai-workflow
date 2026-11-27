@@ -2,7 +2,11 @@
 
 **Date:** 2026-10-27  
 **Step:** 7a-4 (symbol-level write tool; tools.md edit requires user approval)  
-**Status:** pending approval
+**Status:** applied
+
+**Disposition (2026-11-27, reviewed at `2538812`):** The row is present in `docs/specifications/features/tools.md` §6.4. Implementation is registered through `packages/tools/src/l/refactor/index.ts`, with its wrapper in `replaceSymbol.ts` and Python AST implementation in `packages/tools/python/aiw_sidecar/refactor.py`. Existing coverage in `packages/tools/test/l-refactor.test.ts` includes dry-run, function/method replacement, missing symbols, unsupported languages, and decorator parsing. The historical implementation path below predates the current module layout; no additional implementation approval is needed.
+
+The original proposal below is retained as historical context. This disposition takes precedence over its pending language.
 
 ---
 

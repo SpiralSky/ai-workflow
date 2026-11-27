@@ -2,7 +2,11 @@
 
 **Date:** 2026-10-27  
 **Step:** 7a-2 (fix planner prompt contradiction, option 3 approved)  
-**Status:** pending approval
+**Status:** applied
+
+**Disposition (2026-11-27, reviewed at `2538812`):** The proposed replacement is already present in `packages/core/prompts/orchestrate.md` (conditional hypothesis and reference-passing bullets), consistent with `docs/specifications/features/orchestrate.md` §3.1. The wording below records the historical proposal and requires no further approval or implementation.
+
+The original proposal below is retained as historical context. This disposition takes precedence over its pending language.
 
 ---
 
