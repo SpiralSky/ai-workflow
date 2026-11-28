@@ -65,6 +65,7 @@ test("renameSymbol: function, method, parameter; dryRun first; package still imp
     assert.deepEqual(dry.files.map((f: any) => f.path), ["pkg/__init__.py", "pkg/models.py", "pkg/util.py", "pkg/views.py"]);
     const r = await ws.run("renameSymbol", { symbol: "pkg/util.py#slugify", newName: "make_slug" });
     assert.deepEqual(r.files, dry.files);
+    assert.deepEqual(r.textOccurrences, []);
     assert.ok(r.files.every((f: any) => f.added >= 1 && f.removed >= 1));
     assert.equal(py(ws.root, SHOW), BASE_OUT);
     assert.equal(py(ws.root, "import pkg; print(pkg.make_slug('A B'))"), "a-b");
@@ -80,6 +81,113 @@ test("renameSymbol: function, method, parameter; dryRun first; package still imp
   } finally { ws.done(); }
 });
 
+test("renameSymbol: L1-style class rename follows public imports, exports and type uses", { skip: skipReason }, async () => {
+  const ws = setup({
+    "fulfil/__init__.py": "",
+    "fulfil/models/__init__.py": [
+      "from .product import Product, Sku",
+      "__all__ = ['Product', 'Sku'] # Keep the old Sku spelling in this note.",
+      "",
+    ].join("\n"),
+    "fulfil/models/product.py": [
+      "from dataclasses import dataclass",
+      "",
+      "__all__: list[str] = ['Product'] + [r\"Sku\"]",
+      "",
+      "class Sku(str):",
+      "    pass",
+      "",
+      "@dataclass",
+      "class Product:",
+      "    code: Sku",
+      "",
+    ].join("\n"),
+    "fulfil/service.py": [
+      "from .models import Product, Sku",
+      "",
+      "def create(value: str) -> Product:",
+      "    return Product(Sku(value))",
+      "",
+    ].join("\n"),
+    "fulfil/legacy.py": 'from .models.product import Sku as LegacySku\n__all__ = ["LegacySku"]\n',
+    "fulfil/public.py": 'from .models import *\nif True:\n    __all__ = ["Sku"]\n',
+    "other.py": 'class Sku: pass\n__all__ = ["Sku"]\n',
+  });
+  try {
+    const before = tree(ws.root);
+    const args = { symbol: "fulfil/models/product.py#Sku", newName: "ProductCode" };
+    const dry = await ws.run("renameSymbol", { ...args, dryRun: true });
+    assert.deepEqual(tree(ws.root), before);
+    assert.match(dry.diff, /\+__all__ = \['Product', 'ProductCode'\]/);
+    const applied = await ws.run("renameSymbol", args);
+    assert.deepEqual(applied.files, dry.files);
+    assert.deepEqual(applied.textOccurrences, dry.textOccurrences);
+    assert.deepEqual(applied.textOccurrences, [
+      { path: "fulfil/models/__init__.py", line: 2, text: "__all__ = ['Product', 'ProductCode'] # Keep the old Sku spelling in this note." },
+      { path: "other.py", line: 2, text: '__all__ = ["Sku"]' },
+    ]);
+    const after = tree(ws.root);
+    assert.equal(after["other.py"], before["other.py"]);
+    assert.equal(after["fulfil/legacy.py"], 'from .models.product import ProductCode as LegacySku\n__all__ = ["LegacySku"]\n');
+    assert.equal(after["fulfil/public.py"], 'from .models import *\nif True:\n    __all__ = ["ProductCode"]\n');
+    assert.equal(after["fulfil/models/__init__.py"], before["fulfil/models/__init__.py"]!
+      .replace("import Product, Sku", "import Product, ProductCode")
+      .replace("'Sku'", "'ProductCode'"));
+    assert.equal(after["fulfil/models/product.py"], before["fulfil/models/product.py"]!.replace(/Sku/g, "ProductCode"));
+    assert.equal(after["fulfil/service.py"], before["fulfil/service.py"]!.replace(/Sku/g, "ProductCode"));
+  } finally { await ws.done(); }
+});
+
+test("renameSymbol: rewrites literal export entries and reports untouched Python strings and comments", { skip: skipReason }, async () => {
+  const mentions = [
+    '"""Sku is the old name.',
+    'Mention Sku again here."""',
+    'key = "Sku"; other_key = "Sku"  # Sku',
+    'message = f"Unknown Sku: {key}"',
+    'other = "oldSku Sku2 Sku_name"',
+    '# Sku is still used in persisted data.',
+    "",
+  ].join("\n");
+  const ws = setup({
+    "product.py": [
+      "class Sku: pass",
+      'café = True; __all__ = ["S"  # concatenate the export',
+      '                        "ku"]',
+      '__all__ += ("Sku",)',
+      String.raw`__all__.append("\x53ku")`,
+      '__all__.extend(["Sku"])',
+      'def local():',
+      '    __all__ = ["Sku"]',
+      '    return __all__',
+      "",
+    ].join("\n"),
+    "mentions.py": mentions,
+    "mentions.pyi": "# Stub documentation mentions Sku.\n",
+  });
+  try {
+    const result = await ws.run("renameSymbol", { path: "product.py", name: "Sku", line: 1, newName: "ProductCode" });
+    assert.deepEqual(result.files.map((f: { path: string }) => f.path), ["product.py"]);
+    assert.equal(readFileSync(join(ws.root, "mentions.py"), "utf8"), mentions);
+    assert.equal(readFileSync(join(ws.root, "product.py"), "utf8"), [
+      "class ProductCode: pass",
+      'café = True; __all__ = ["ProductCode"  # concatenate the export',
+      '                        ""]',
+      '__all__ += ("ProductCode",)',
+      '__all__.append("ProductCode")',
+      '__all__.extend(["ProductCode"])',
+      'def local():',
+      '    __all__ = ["Sku"]',
+      '    return __all__',
+      "",
+    ].join("\n"));
+    assert.deepEqual(result.textOccurrences, [
+      ...[1, 2, 3, 4, 6].map((line) => ({ path: "mentions.py", line, text: mentions.split("\n")[line - 1] })),
+      { path: "mentions.pyi", line: 1, text: "# Stub documentation mentions Sku." },
+      { path: "product.py", line: 8, text: '__all__ = ["Sku"]' },
+    ]);
+  } finally { await ws.done(); }
+});
+
 test("renameSymbol: unresolvable uses are listed in `unsure`, not changed", { skip: skipReason }, async () => {
   const ws = setup();
   try {
@@ -90,6 +198,15 @@ test("renameSymbol: unresolvable uses are listed in `unsure`, not changed", { sk
     assert.match(views, /shout\(u\.label\)/); // annotated receiver: resolved by jedi and renamed
     assert.match(views, /slugify\(u\.label, sep/);
   } finally { ws.done(); }
+});
+
+test("renameSymbol: export strings use Python's normalized identifier", { skip: skipReason }, async () => {
+  const ws = setup({ "product.py": 'class Sku: pass\n__all__ = ["Sku"]\n' });
+  try {
+    const result = await ws.run("renameSymbol", { symbol: "product.py#Sku", newName: "Kit" });
+    assert.equal(readFileSync(join(ws.root, "product.py"), "utf8"), 'class Kit: pass\n__all__ = ["Kit"]\n');
+    assert.deepEqual(result.textOccurrences, []);
+  } finally { await ws.done(); }
 });
 
 test("moveSymbol: creates the target module and package, rewrites users; keepReexport", { skip: skipReason }, async () => {
