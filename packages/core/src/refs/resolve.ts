@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { extractRefs, type RefToken } from "./parse.ts";
+import { extractRefs, unescapeAt, type RefToken } from "./parse.ts";
 import { isLiveRef, RefError, type CallRecord, type LiveRef, type RefStore } from "./store.ts";
 
 /** Inline limit in characters (about 500 tokens, references §5.1). */
@@ -233,7 +233,8 @@ export async function renderReferences(ctx: ResolveContext, instruction: string)
   const handles: string[] = [];
   const records: RenderedRef[] = [];
   const seen = new Set<string>();
-  for (const t of extractRefs(instruction)) {
+  const knownNames = ctx.store.names();
+  for (const t of extractRefs(instruction, knownNames)) {
     if (seen.has(t.raw)) continue;
     seen.add(t.raw);
     const r = await renderOne(ctx, t, false);
@@ -242,7 +243,7 @@ export async function renderReferences(ctx: ResolveContext, instruction: string)
     if (r.block === undefined) continue;
     inline.push({ ref: t.raw, text: r.block });
     // transitive: refs inside this content, one level, handles only
-    for (const n of extractRefs(r.block.slice(r.block.indexOf(":\n") + 2))) {
+    for (const n of extractRefs(r.block.slice(r.block.indexOf(":\n") + 2), knownNames)) {
       if (seen.has(n.raw)) continue;
       seen.add(n.raw);
       try {
@@ -254,7 +255,7 @@ export async function renderReferences(ctx: ResolveContext, instruction: string)
       }
     }
   }
-  const parts = [instruction];
+  const parts = [unescapeAt(instruction)];
   if (inline.length) parts.push(inline.map((i) => i.text).join("\n\n"));
   if (handles.length) parts.push("Handles (fetch with resolve):\n" + handles.join("\n"));
   return { text: parts.join("\n\n"), inline, handles, records };
