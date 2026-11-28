@@ -13,6 +13,71 @@ Python 3.12 and the tier-L venv, then `npm test` and `npm run typecheck`.
 | `docker/aiw-base/` | Grading base image; build with the repository-root context. |
 | `runs/` | Run outputs (git-ignored). |
 | `runs-archive/` | Historical evidence (git-ignored); preserve separately when transferring machines. |
+| `configs/luna-flex-*-v1.json` | Draft smoke and three-arm Luna Flex presets with explicit run and campaign accounting. |
+| `scripts/plan-luna-flex.ts` | Credential-free validator and command printer; never starts evaluation. |
+
+## Luna Flex draft presets
+
+After `npm ci`, from the repository root, plan either preset without API credentials:
+
+```bash
+node --import tsx experiments/scripts/plan-luna-flex.ts experiments/configs/luna-flex-smoke-v1.json
+node --import tsx experiments/scripts/plan-luna-flex.ts experiments/configs/luna-flex-three-arm-v1.json
+```
+
+The entry point validates the JSON schema, price-table version, campaign budget sum and real
+problem manifests, then calls the runner's `resolveConfig` and `expandJobs`. Its JSON output
+contains resolved configurations, jobs, argument arrays and shell-quoted commands. It reads
+no account credentials, creates no runs and performs no admission, container or network calls.
+It is a planning check, not evidence that a paid run is admitted or affordable. No history-based
+cost projection is made; the live CLI performs its own preflight. There is no new runner mode,
+`--config`, `--dry-run` or `--service-tier` option.
+
+| Preset | Treatment | Tasks / repetitions | Budget |
+|--------|-----------|---------------------|--------|
+| Smoke v1 | baseline + low tools (`S`) | `01-chunk-off-by-one`, once | $0.50 total |
+| Three-arm v1 | baseline + low tools (`S`); baseline + rich tools (`L`); orchestrate + rich tools (`L`) | identical explicit L1–L5 list, once per arm | $0.50 per arm, $1.50 campaign total |
+
+Both main and secondary models are explicitly `gpt-6-luna`, provider `openai`, concurrency 1,
+secondary cap 4, temperature field 0 and branch renderer `trace`. The direct OpenAI client
+currently omits temperature from requests. Low/rich means the existing S/L tool catalogs;
+the tasks stay identical even when low tools make a repair harder. The orchestrate treatment
+is explicitly `orchestrate[rerank=none]`, following the preliminary review's first comparison;
+it uses the existing mode and does not call a classifier or an LLM reranker. This is a draft
+tool/mode ablation, not the spec's default `compare` or its two-small-task variance pilot.
+Five tasks on one fulfil codebase and one repetition do not establish transfer or cost variance.
+
+Each arm needs a separate run because the current CLI sets one tool tier for the whole run.
+Budgets include every role and every failed/retried attempt. The campaign budget is the sum of
+the run budgets, a planning allocation rather than a new shared meter across runs. Meter estimates
+can overshoot by an unexpectedly expensive response. Smoke is a separate $0.50 allocation;
+executing both presets would allocate $2.00 in total. These are draft limits for later owner
+authorization, not permission to spend. Each later repetition requires another explicit allocation.
+
+The existing client always requests `service_tier: "flex"`; no CLI flag is needed. Repository
+price table `2026-11-13` contains standard and Flex entries; Flex USD per million tokens is
+0.05 uncached input, 0.005 cached input and 0.25 output. These are repository rates, not newly
+verified provider pricing. Actual response tier selects the price; a missing/unknown tier leaves
+cost unknown. Preserve token categories, `costSource`, table version, all-role/all-attempt totals
+and served-tier accounting. Unknown costs invalidate a priced comparison; do not assume Flex
+from the requested tier. Confirm current model availability, prices, credit eligibility and expiry
+with the target OpenAI API account before an authorized live run.
+
+**Execution remains gated.** Land the prerequisite fixes and these presets first. On the target
+headless machine install Node/dependencies, Python 3.12 and tier-L sidecar dependencies, build
+the packaged server if required, and obtain current matching container admission for the smoke
+and all five comparison fixtures (see below). The orchestrate arm also needs current selection
+gate evidence for `rerank=none`. Record the landed revision, preset identity, fixture/check/image
+identities and individual run IDs. After explicit paid-run authorization, supply `OPENAI_API_KEY`
+on that machine and execute only the printed smoke command; inspect its grading, served-tier
+and accounting results before authorizing the comparison. Credentials stay host-side.
+
+Keep the three arm run directories separate: the current combiner requires matching tool tiers,
+so do not pass S and L runs to `aiw report` as one report. Compare their job outputs with the
+arm identity and budget attached, counting failures and incomplete/budget-stopped runs. The
+printed arm order is fixed; if repetitions are later authorized, rotate execution order to avoid
+systematically favoring an arm. A green local planner does not check selection/admission gates,
+live availability, account credit or actual Flex response metadata.
 
 ## Fixture verification
 

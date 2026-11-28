@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "id": "luna-flex-three-arm-v1",
+  "status": "draft-awaiting-fixes-and-admission",
+  "accounting": {
+    "currency": "USD",
+    "scope": "all-roles-all-attempts",
+    "costSource": "price-table",
+    "priceTable": "2026-11-13",
+    "requestedServiceTier": "flex",
+    "missingCost": "invalid-for-priced-comparison",
+    "campaignBudgetUsd": 1.5
+  },
+  "runs": [
+    {
+      "id": "baseline-low",
+      "flags": {
+        "provider": "openai",
+        "model": "gpt-6-luna",
+        "secondaryModel": "gpt-6-luna",
+        "temperature": 0,
+        "reps": 1,
+        "budget": 0.5,
+        "full": false,
+        "concurrency": 1,
+        "branchContext": "trace",
+        "secondaryCap": 4,
+        "problems": "L1-rename-sku,L2-split-pricing,L3-import-cycle,L4-currency-param,L5-refund-double-count",
+        "mode": "baseline",
+        "tools": "S"
+      }
+    },
+    {
+      "id": "baseline-rich",
+      "flags": {
+        "provider": "openai",
+        "model": "gpt-6-luna",
+        "secondaryModel": "gpt-6-luna",
+        "temperature": 0,
+        "reps": 1,
+        "budget": 0.5,
+        "full": false,
+        "concurrency": 1,
+        "branchContext": "trace",
+        "secondaryCap": 4,
+        "problems": "L1-rename-sku,L2-split-pricing,L3-import-cycle,L4-currency-param,L5-refund-double-count",
+        "mode": "baseline",
+        "tools": "L"
+      }
+    },
+    {
+      "id": "orchestrate-rich",
+      "flags": {
+        "provider": "openai",
+        "model": "gpt-6-luna",
+        "secondaryModel": "gpt-6-luna",
+        "temperature": 0,
+        "reps": 1,
+        "budget": 0.5,
+        "full": false,
+        "concurrency": 1,
+        "branchContext": "trace",
+        "secondaryCap": 4,
+        "problems": "L1-rename-sku,L2-split-pricing,L3-import-cycle,L4-currency-param,L5-refund-double-count",
+        "mode": "orchestrate[rerank=none]",
+        "tools": "L"
+      }
+    }
+  ]
+}

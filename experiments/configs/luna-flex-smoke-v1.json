@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "id": "luna-flex-smoke-v1",
+  "status": "draft-awaiting-fixes-and-admission",
+  "accounting": {
+    "currency": "USD",
+    "scope": "all-roles-all-attempts",
+    "costSource": "price-table",
+    "priceTable": "2026-11-13",
+    "requestedServiceTier": "flex",
+    "missingCost": "invalid-for-priced-comparison",
+    "campaignBudgetUsd": 0.5
+  },
+  "runs": [
+    {
+      "id": "baseline-low",
+      "flags": {
+        "provider": "openai",
+        "model": "gpt-6-luna",
+        "secondaryModel": "gpt-6-luna",
+        "temperature": 0,
+        "reps": 1,
+        "budget": 0.5,
+        "full": false,
+        "concurrency": 1,
+        "branchContext": "trace",
+        "secondaryCap": 4,
+        "problems": "01-chunk-off-by-one",
+        "mode": "baseline",
+        "tools": "S"
+      }
+    }
+  ]
+}
