@@ -1,12 +1,13 @@
 import test from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { catalog } from "@aiw/tools";
-import { isHardNegativeToolName } from "@aiw/core";
-import { assertRunSelectionGate, runSelectionCheck, validateSelectionCases, type SelectionCheckReport, type SelectionCase } from "../src/selection-check.ts";
+import { catalog, toHostDecl } from "@aiw/tools";
+import { buildRegistry, createSelector, noneReranker, isHardNegativeToolName } from "@aiw/core";
+import { assertSelectionGate, assertRunSelectionGate, selectionMisses, runSelectionCheck, validateSelectionCases, type SelectionCheckReport, type SelectionCase } from "../src/selection-check.ts";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 
@@ -52,10 +53,10 @@ test("selection gate checks each rerank variant and covers refusals", () => {
     catalogHash: "hash",
     casesHash: "cases",
     rerank: "none",
-    results: [{ n: 50, recall: 0.9, meanShortlistSize: 2, p95ShortlistSize: 3,
+    results: [{ n: catalog("L", { root: repoRoot }).length, recall: 0.9, meanShortlistSize: 2, p95ShortlistSize: 3,
       hardNegatives: 0, forbiddenHits: 0, failures: [], judgeCostUsd: 0 }],
   };
-  const base = { kind: "pilot" as const, frameworks: ["orchestrate[rerank=none]"], catalogHash: "hash", reports: [report] };
+  const base = { kind: "pilot" as const, frameworks: ["orchestrate[rerank=none]"], catalogHash: "hash", casesHash: "cases", reports: [report] };
   assert.doesNotThrow(() => assertRunSelectionGate(base));
   const classifier = { provider: "typesafe" as const, model: "jev-1.14.0", threshold: 0.8, policy: "noul-v1" as const };
   const classifierReport: SelectionCheckReport = { ...report, rerank: "classifier", classifier };
@@ -77,4 +78,78 @@ test("selection gate checks each rerank variant and covers refusals", () => {
   assert.throws(() => assertRunSelectionGate({ ...base,
     frameworks: ["orchestrate[rerank=none]", "orchestrate[rerank=classifier]"], reports: [report], classifier }),
   /aiw selection check --rerank classifier/);
+});
+
+
+test("selection gate rejects stale cases and uncovered catalog sizes", () => {
+  const casesHash = createHash("sha256").update(readFileSync(join(repoRoot, "experiments/selection/cases.json"))).digest("hex");
+  const report: SelectionCheckReport = {
+    format: 1, catalogHash: "hash", casesHash, rerank: "none",
+    results: [{ n: 200, recall: 1, meanShortlistSize: 2, p95ShortlistSize: 2,
+      hardNegatives: 0, forbiddenHits: 0, failures: [], judgeCostUsd: 0 }],
+  };
+  const base = { report, catalogHash: "hash", casesHash, catalogSize: 200, rerank: "none" as const };
+  assert.doesNotThrow(() => assertSelectionGate(base));
+  assert.throws(() => assertSelectionGate({ ...base, casesHash: "changed" }), /stale cases hash/);
+  assert.throws(() => assertSelectionGate({ ...base, catalogSize: 1000 }), /requested catalog size 1000/);
+  assert.throws(() => assertSelectionGate({ ...base, report: { ...report, results: [] } }), /catalog size/);
+  const run = { kind: "pilot" as const, frameworks: ["orchestrate[rerank=none,catalog=200]"], catalogHash: "hash", reports: [report] };
+  assert.doesNotThrow(() => assertRunSelectionGate(run));
+  assert.throws(() => assertRunSelectionGate({ ...run, reports: [{ ...report, casesHash: "old" }] }), /stale cases hash/);
+  assert.throws(() => assertRunSelectionGate({ ...run, frameworks: ["orchestrate[rerank=none,catalog=1000]"] }), /catalog size 1000/);
+  assert.throws(() => assertRunSelectionGate({ ...run, frameworks: [...run.frameworks, "orchestrate[rerank=none,catalog=1000]"] }), /catalog size 1000/);
+  assert.doesNotThrow(() => assertRunSelectionGate({ ...run, reports: [{ ...report, casesHash: "old" }, report] }));
+  assert.throws(() => assertSelectionGate({ ...base, report: { ...report, results: [{ ...report.results[0]!, recall: NaN }] } }), /below 90%/);
+});
+
+test("miss accounting distinguishes retrieval, rerank and truncation without counting recovered tools", () => {
+  assert.deepEqual(selectionMisses(["absent", "dropped", "cut", "kept", "recovered", "absent"], {
+    retrieved: ["dropped", "cut", "kept"].map((name) => ({ name, score: 1 })),
+    reranked: ["kept", "cut"], final: ["kept", "recovered"],
+  }), [
+    { tool: "absent", stage: "retrieval" },
+    { tool: "dropped", stage: "rerank" },
+    { tool: "cut", stage: "truncation" },
+  ]);
+});
+
+test("none rerank misses are retrieval or truncation, never rerank losses", async () => {
+  const decls = buildRegistry(catalog("L", { root: repoRoot }).map((tool) => ({
+    ...toHostDecl(tool), description: "sharedword",
+    meta: { ...toHostDecl(tool).meta, whenToUse: "sharedword", examples: [] },
+  })), { warn: () => {} }).decls;
+  const selection = await createSelector({ reranker: noneReranker, k: 10, n: 2 }).select({ instruction: "sharedword" }, decls);
+  assert.equal(selection.stages.retrieved.length, 10);
+  assert.deepEqual(selection.stages.reranked, selection.stages.retrieved.map((item) => item.name));
+  const cut = selection.stages.reranked![2]!;
+  const absent = decls.find((tool) => !selection.stages.reranked!.includes(tool.name))!.name;
+  assert.deepEqual(selectionMisses([cut, absent, selection.tools[0]!.name], selection.stages), [
+    { tool: cut, stage: "truncation" }, { tool: absent, stage: "retrieval" },
+  ]);
+});
+
+
+test("shipped none-rerank audit accounts for every missing tool at each catalog size", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "aiw-selection-audit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const casesPath = join(repoRoot, "experiments/selection/cases.json");
+  const cases = JSON.parse(readFileSync(casesPath, "utf8")) as SelectionCase[];
+  const report = await runSelectionCheck({ root, casesPath, catalogs: [50, 200, 1000], rerank: "none" });
+  for (const row of report.results) {
+    assert.equal(row.recall, (cases.length - row.failures.length) / cases.length);
+    const misses = row.failures.flatMap((failure) => failure.misses!);
+    t.diagnostic(`catalog=${row.n}: ${row.failures.length} failed cases; ` +
+      ["retrieval", "rerank", "truncation"].map((stage) => `${stage}=${misses.filter((miss) => miss.stage === stage).length}`).join(", "));
+    for (const failure of row.failures) {
+      t.diagnostic(`${failure.id}: ${failure.misses!.map((miss) => `${miss.tool} (${miss.stage})`).join(", ")}`);
+      const expected = cases.find((item) => item.id === failure.id)!.expected;
+      assert.deepEqual(failure.misses!.map((miss) => miss.tool), expected.filter((tool) => !failure.shortlisted.includes(tool)));
+      assert.ok(failure.misses!.length > 0);
+      assert.ok(failure.misses!.every((miss) => miss.stage === "retrieval" || miss.stage === "truncation"));
+    }
+  }
+  // Ensure this audits real misses rather than passing vacuously on perfect recall.
+  assert.ok(report.results.some((row) => row.failures.length > 0));
+  const saved = JSON.parse(readFileSync(join(root, "experiments/reports/selection/none.json"), "utf8"));
+  assert.deepEqual(saved, report);
 });
