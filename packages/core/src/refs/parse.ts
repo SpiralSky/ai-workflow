@@ -59,20 +59,46 @@ function classify(body: string): RefBody {
   return { kind: "malformed", reason: "not a step, call, name or path (a root file is written @./name)" };
 }
 
-/** Masks code without moving token offsets. Inline spans cannot cross a fenced block. */
-function maskLiteralCode(text: string): string {
-  const blank = (code: string) => code.replace(/[^\r\n]/g, " ");
-  const prose = (part: string) => part
-    .replace(INLINE_CODE, (span, _ticks: string, content: string) =>
-      /^@[^\s`'"<>]+$/.test(content) ? span : blank(span))
-    .replace(PYTHON_DECORATOR_LINES, blank);
-  let masked = "";
+/**
+ * Transforms prose and literal code separately. Fences take priority, so inline spans
+ * cannot cross them. Reference extraction can treat single-ref inline spans as prose.
+ */
+function mapCodeAndProse(
+  text: string,
+  prose: (part: string) => string,
+  code: (part: string) => string,
+  allowInlineRefs = false,
+): string {
+  const outsideFence = (part: string) => {
+    const spans = [...part.matchAll(PYTHON_DECORATOR_LINES)];
+    for (const span of part.matchAll(INLINE_CODE)) {
+      if (!allowInlineRefs || !/^@[^\s`'"<>]+$/.test(span[2]!)) spans.push(span);
+    }
+    spans.sort((left, right) => left.index - right.index);
+    let result = "";
+    let start = 0;
+    for (const span of spans) {
+      const end = span.index + span[0].length;
+      if (end <= start) continue;
+      if (span.index > start) result += prose(part.slice(start, span.index));
+      result += code(part.slice(Math.max(start, span.index), end));
+      start = end;
+    }
+    return result + prose(part.slice(start));
+  };
+
+  let result = "";
   let start = 0;
   for (const fence of text.matchAll(FENCED_CODE)) {
-    masked += prose(text.slice(start, fence.index)) + blank(fence[0]);
+    result += outsideFence(text.slice(start, fence.index)) + code(fence[0]);
     start = fence.index + fence[0].length;
   }
-  return masked + prose(text.slice(start));
+  return result + outsideFence(text.slice(start));
+}
+
+/** Masks code without moving token offsets. */
+function maskLiteralCode(text: string): string {
+  return mapCodeAndProse(text, part => part, part => part.replace(/[^\r\n]/g, " "), true);
 }
 
 /**
@@ -108,9 +134,9 @@ export function extractRefs(text: string, knownNames?: readonly string[]): RefTo
   return out;
 }
 
-/** Replaces each `@@` in `text` with `@` (the literal-@ escape); call after resolving references. */
+/** Replaces each `@@` in prose with `@`, preserving literal code. */
 export function unescapeAt(text: string): string {
-  return text.replace(/@@/g, "@");
+  return mapCodeAndProse(text, part => part.replace(/@@/g, "@"), part => part);
 }
 
 /**

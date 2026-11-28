@@ -39256,16 +39256,34 @@ function classify(body) {
   }
   return { kind: "malformed", reason: "not a step, call, name or path (a root file is written @./name)" };
 }
-function maskLiteralCode(text2) {
-  const blank = (code) => code.replace(/[^\r\n]/g, " ");
-  const prose = (part) => part.replace(INLINE_CODE, (span, _ticks, content) => /^@[^\s`'"<>]+$/.test(content) ? span : blank(span)).replace(PYTHON_DECORATOR_LINES, blank);
-  let masked = "";
+function mapCodeAndProse(text2, prose, code, allowInlineRefs = false) {
+  const outsideFence = (part) => {
+    const spans = [...part.matchAll(PYTHON_DECORATOR_LINES)];
+    for (const span of part.matchAll(INLINE_CODE)) {
+      if (!allowInlineRefs || !/^@[^\s`'"<>]+$/.test(span[2])) spans.push(span);
+    }
+    spans.sort((left, right) => left.index - right.index);
+    let result2 = "";
+    let start2 = 0;
+    for (const span of spans) {
+      const end = span.index + span[0].length;
+      if (end <= start2) continue;
+      if (span.index > start2) result2 += prose(part.slice(start2, span.index));
+      result2 += code(part.slice(Math.max(start2, span.index), end));
+      start2 = end;
+    }
+    return result2 + prose(part.slice(start2));
+  };
+  let result = "";
   let start = 0;
   for (const fence of text2.matchAll(FENCED_CODE)) {
-    masked += prose(text2.slice(start, fence.index)) + blank(fence[0]);
+    result += outsideFence(text2.slice(start, fence.index)) + code(fence[0]);
     start = fence.index + fence[0].length;
   }
-  return masked + prose(text2.slice(start));
+  return result + outsideFence(text2.slice(start));
+}
+function maskLiteralCode(text2) {
+  return mapCodeAndProse(text2, (part) => part, (part) => part.replace(/[^\r\n]/g, " "), true);
 }
 function extractRefs(text2, knownNames) {
   const out = [];
@@ -39289,7 +39307,7 @@ function extractRefs(text2, knownNames) {
   return out;
 }
 function unescapeAt(text2) {
-  return text2.replace(/@@/g, "@");
+  return mapCodeAndProse(text2, (part) => part.replace(/@@/g, "@"), (part) => part);
 }
 function listValidRefs(store) {
   const out = [];

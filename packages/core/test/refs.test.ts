@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { extractRefs, validateRefs, formatRefIssues, listValidRefs, RefStore, stateProxy, resolveRef, renderReferences, type CodeReader, type ResolveContext } from "../src/index.ts";
+import { extractRefs, validateRefs, formatRefIssues, listValidRefs, RefStore, stateProxy, resolveRef, renderReferences, unescapeAt, type CodeReader, type ResolveContext } from "../src/index.ts";
 
 const sha = (s: string) => createHash("sha1").update(s).digest("hex");
 const kinds = (text: string) => extractRefs(text).map((t) => `${t.kind}:${t.raw}`);
@@ -151,11 +151,28 @@ test("inline vs handle rendering, nested refs as handles", async () => {
   assert.deepEqual(r2.records.map((x) => [x.ref, x.mode, !!x.nested]), [["@s3", "inline", false], ["@s1.c2", "handle", true]]);
 });
 
+const literalAtCode = [
+  "Use `@@escaped` and ``marker = `@@` ``.",
+  "```python",
+  'marker = "@@"',
+  "```",
+  '  @registry.decorate(key="@@") # marker @@',
+  "  def method(self):",
+  "      pass",
+].join("\n");
+
+test("unescapeAt changes prose escapes and preserves literal code", () => {
+  const unclosedFence = '\n```python\nmarker = "@@"';
+  const text = "Before @@s2.\n" + literalAtCode + "\nAfter @@." + unclosedFence;
+  const expected = "Before @s2.\n" + literalAtCode + "\nAfter @." + unclosedFence;
+  assert.equal(unescapeAt(text), expected);
+});
+
 test("rendering unescapes the instruction while keeping literal code and resolved content intact", async () => {
   const store = fixture();
   store.setNamed("property", "saved @@ content", 1);
   const ctx = { store, reader: reader({}) };
-  const instruction = "Use @@custom and `@property`.\n```py\n@property\n```";
+  const instruction = "Use @@custom and `@property`.\n" + literalAtCode;
   const rendered = await renderReferences(ctx, instruction);
   assert.ok(rendered.text.startsWith(instruction.replace("@@custom", "@custom") + "\n\n"));
   assert.deepEqual(rendered.records.map((record) => record.ref), ["@property"]);
