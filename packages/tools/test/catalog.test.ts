@@ -5,6 +5,11 @@ import { catalog, toHostDecl } from "../src/index.ts";
 const tools = catalog("S", { root: "/tmp" });
 const fullL = catalog("L", { root: "/tmp" });
 
+test("renameSymbol declares the locations of remaining text mentions", () => {
+  const rename = fullL.find((tool) => tool.name === "renameSymbol")!;
+  assert.match(toHostDecl(rename).returns!, /textOccurrences: \{ path: string; line: number; text: string \}\[\]/);
+});
+
 test("S order and unique names", () => {
   assert.deepEqual(tools.map((t) => t.name), ["bash", "readFile", "writeFile", "edit", "grep", "findFiles"]);
   assert.equal(new Set(tools.map((t) => t.name)).size, tools.length);
