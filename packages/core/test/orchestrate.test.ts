@@ -75,7 +75,11 @@ const readOnly = (user: string, turn: number): Msg =>
   turn === 0 ? run("branch", `const t = await tools.readFile({ q: "a.ts" }); return t;`) : "Read it: see @s1.c1.";
 
 test("do end-to-end: report with Step: s1, handoff attached, planner resolve of @s1.c1", async () => {
-  const t = await setup(readOnly);
+  const t = await setup((user, turn) => {
+    if (user.startsWith("reuse")) return "Used the earlier evidence.";
+    if (turn === 0) return run("branch", `state.source = await tools.readFile({ q: "a.ts" });`);
+    return "Read it: see @s1.c1.";
+  });
   assert.deepEqual(t.fw.tools.map((x) => x.name), ["do", "resolve"]);
   assert.ok(t.fw.instructions.includes("`do`"));
   const r = await t.tool("do").handle({ instruction: "read a.ts", tools: ["readFile"] }, t.call());
@@ -89,8 +93,13 @@ test("do end-to-end: report with Step: s1, handoff attached, planner resolve of 
   const rr = await t.tool("resolve").handle({ ref: "@s1.c1" }, t.call());
   assert.deepEqual(rr, { text: "contents", isError: false });
   // second do gets s2
-  const r2 = await t.tool("do").handle({ instruction: "again with @s1.c1", tools: ["readFile"] }, t.call());
+  const r2 = await t.tool("do").handle({ instruction: "reuse @s1.c1 and @source", tools: ["readFile"] }, t.call());
+  assert.equal(r2.isError, false, r2.text);
   assert.match(r2.text, /Step: s2$/);
+  const handoffText = t.llm.requests.at(-1).messages[0].content;
+  assert.match(handoffText, /@s1\.c1 \(from step 1\):\ncontents/);
+  assert.match(handoffText, /@source \(from step 1\):\ncontents/);
+  assert.deepEqual(t.host.calls.map((c) => c.name), ["readFile"]);
 });
 
 test("do selects with BM25 when no override", async () => {

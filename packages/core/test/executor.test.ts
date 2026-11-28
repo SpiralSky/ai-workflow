@@ -29,14 +29,17 @@ class FakeHost implements Host {
       await writeFile(join(this.ws, a.q ?? "out.txt"), "data");
       return "written";
     }
-    if (req.name === "runTests") return { exitCode: 1, out: "FAIL x" };
-    return this.bigResult || "contents";
+    if (req.name === "runTests") {
+      const passed = a.q !== undefined && (await readFile(join(this.ws, a.q), "utf8")) === "data";
+      return passed ? { exitCode: 0, out: "PASS x" } : { exitCode: 1, out: "FAIL x" };
+    }
+    return this.bigResult || readFile(join(this.ws, a.q ?? "a.ts"), "utf8");
   }
   async close() {}
 }
 
 /** A scripted model: each entry is a text reply or a list of branch programs (one tool call each). */
-type Step = string | { code: string }[];
+type Step = string | { code: string; intent?: string }[];
 function scripted(steps: Step[]) {
   const requests: any[] = [];
   const client: LLMClient = {
@@ -122,15 +125,54 @@ test("last-turn notice goes in before the last allowed turn only", async () => {
   assert.deepEqual(lastMsg(2), { role: "user", content: LAST_TURN_NOTICE });
 });
 
-test("cap exhaustion: still calling tools on the last turn gives Budget: exhausted", async () => {
-  const t = await setup([prog(`async () => 1`), prog(`async () => 2`)], { turns: 2 });
+test("cap exhaustion reports completed writes and all blocked requests", async () => {
+  const t = await setup(
+    [
+      prog(`async (tools) => await tools.writeFile({ q: "complete.txt" })`),
+      [
+        { code: `async (tools) => await tools.writeFile({ q: "blocked.txt" })`, intent: "Write blocked.txt" },
+        { code: `async (tools) => await tools.runTests({ q: "complete.txt" })` },
+      ],
+    ],
+    { turns: 2, shortlist: ["writeFile", "runTests"] },
+  );
   const r = await t.run();
   assert.equal(r.turns, 2);
   assert.equal(r.exhausted, true);
-  assert.match(r.report, /\nBudget: exhausted\n/);
   assert.match(r.report, /No report/);
+  assert.match(r.report, /\nChanged: complete\.txt \(added\)\nBudget: exhausted\n/);
+  assert.match(r.report, /\nBlocked calls \(not run\): branch \(Write blocked\.txt\); branch \(mentions runTests\)\nStep: s1$/);
+  assert.deepEqual(r.changed, { added: ["complete.txt"], modified: [], deleted: [] });
   assert.deepEqual(r.handoff.budget, { turns: 2, used: 2, exhausted: true });
+  assert.deepEqual(t.host.calls.map((c) => c.name), ["writeFile"]);
+  assert.equal(t.store.callCount(1), 1);
   assert.equal(t.llm.requests.length, 2);
+});
+
+test("four turns cover tool discovery, reading, editing and a targeted check", async () => {
+  const t = await setup(
+    [
+      prog(`async (tools) => await tools.findTools({ need: "run the test suite" })`),
+      prog(`async (tools, state) => { state.original = await tools.readFile({ q: "a.ts" }); }`),
+      prog(`async (tools, state) => {
+        if (!state.original.includes("return 1")) return "unexpected source";
+        await tools.writeFile({ q: "a.ts" });
+        return await tools.runTests({ q: "a.ts" });
+      }`),
+      "Edited a.ts. Targeted check passed: @s1.c4.",
+    ],
+    { shortlist: ["readFile", "writeFile"] },
+  );
+  const r = await t.run();
+  assert.deepEqual(t.added, [["runTests"]]);
+  assert.equal(r.turns, 4);
+  assert.equal(r.exhausted, false);
+  assert.deepEqual(t.host.calls.map((c) => c.name), ["readFile", "writeFile", "runTests"]);
+  assert.equal(await readFile(join(t.ws, "a.ts"), "utf8"), "data");
+  assert.deepEqual(t.store.call(1, 4).outcome, { ok: true, exitCode: 0 });
+  assert.match(r.report, /^Edited a\.ts\. Targeted check passed: @s1\.c4\./);
+  assert.match(r.report, /\nChanged: a\.ts \(modified\)\n/);
+  assert.doesNotMatch(r.report, /Budget:|Blocked calls/);
 });
 
 test("findTools escalation adds tools, calls onAddTools first, logs the miss", async () => {
@@ -215,6 +257,19 @@ test("invalid report reference: one repair turn counted against the cap", async 
   assert.equal(repairReq.role, "user");
   assert.match(repairReq.content, /@nowhere/);
   assert.match(repairReq.content, /Valid references/);
+});
+
+test("a tool request on the final report repair turn is surfaced as blocked", async () => {
+  const t = await setup(
+    ["see @nowhere", prog(`async (tools) => await tools.readFile({ q: "a.ts" })`)],
+    { turns: 2, reportMaxChars: 10 },
+  );
+  const r = await t.run();
+  assert.equal(r.exhausted, true);
+  assert.equal(r.turns, 2);
+  assert.match(r.report, /report truncated/);
+  assert.match(r.report, /\nChanged: none\nBudget: exhausted\nBlocked calls \(not run\): branch \(mentions readFile\)\nStep: s1$/);
+  assert.deepEqual(t.host.calls, []);
 });
 
 test("still-invalid reference after repair is replaced with [invalid ref: …]", async () => {

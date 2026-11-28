@@ -322,7 +322,8 @@ export async function runExecutor(input: ExecutorInput): Promise<ExecutorResult>
 
   // ---- loop (arch §5.2)
   let used = 0;
-  let exhausted = false;
+  // The report-repair request also counts towards the cap and can leave blocked calls.
+  const blockedCalls: NonNullable<AssistantMessage["tool_calls"]> = [];
   const request = async (): Promise<AssistantMessage> => {
     used++;
     input.signal?.throwIfAborted();
@@ -330,6 +331,7 @@ export async function runExecutor(input: ExecutorInput): Promise<ExecutorResult>
     if (input.temperature !== undefined) body.temperature = input.temperature;
     const res = await llm.complete(body as Parameters<LLMClient["complete"]>[0]);
     const msg = ((res.response as { choices?: { message?: AssistantMessage }[] })?.choices?.[0]?.message ?? {}) as AssistantMessage;
+    if (used >= cap && msg.tool_calls?.length) blockedCalls.push(...msg.tool_calls);
     messages.push({ ...msg, role: "assistant" });
     return msg;
   };
@@ -345,8 +347,7 @@ export async function runExecutor(input: ExecutorInput): Promise<ExecutorResult>
       break;
     }
     if (used >= cap) {
-      // out of turns and still calling tools: take whatever text came with the calls
-      exhausted = true;
+      // The calls are recorded for the report and must not execute.
       report = textOf(msg);
       break;
     }
@@ -365,7 +366,7 @@ export async function runExecutor(input: ExecutorInput): Promise<ExecutorResult>
       messages.push({ role: "tool", tool_call_id: c.id, content });
     }
   }
-  if (!report) report = exhausted ? "(No report: the turn budget ran out before the executor reported.)" : "(The executor returned an empty report.)";
+  if (!report) report = blockedCalls.length ? "(No report: the turn budget ran out before the executor reported.)" : "(The executor returned an empty report.)";
 
   // ---- finalise (arch §5.4)
   const changed = await input.tracker.end();
@@ -374,7 +375,7 @@ export async function runExecutor(input: ExecutorInput): Promise<ExecutorResult>
     store,
     step,
     changed,
-    exhausted,
+    blockedCalls,
     pathExists: input.pathExists,
     maxChars: limits.reportMaxChars,
     repair:
@@ -387,6 +388,7 @@ export async function runExecutor(input: ExecutorInput): Promise<ExecutorResult>
         : undefined,
   });
 
+  const exhausted = blockedCalls.length > 0;
   const handoff = buildHandoff({
     instruction: input.instruction,
     rendered,

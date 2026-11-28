@@ -4,6 +4,11 @@ import type { ChangeSet } from "./changes.ts";
 /** Default cap on model-written report text, in characters (orchestrate-engine §5.4). */
 export const REPORT_MAX_CHARS = 2000;
 
+/** A model-requested call whose arguments were never executed. */
+interface BlockedCall {
+  function: { name: string; arguments: string };
+}
+
 /** Inputs of {@link finaliseReport}. */
 export interface FinaliseInput {
   /** The executor's report text. */
@@ -13,7 +18,9 @@ export interface FinaliseInput {
   step: number;
   changed: ChangeSet;
   /** The turn budget ran out. */
-  exhausted: boolean;
+  exhausted?: boolean;
+  /** Requests discarded at the cap, including any from the repair turn. */
+  blockedCalls?: readonly BlockedCall[];
   /**
    * Asks the executor for a corrected report, given the repair message. Pass it only while turn
    * budget remains (A-14); the repair turn counts against the cap. May return `undefined` to give up.
@@ -62,6 +69,32 @@ export function changedLine(c: ChangeSet): string {
   return `Changed: ${parts.length ? parts.join(", ") : "none"}`;
 }
 
+/** Summarises discarded requests without passing branch source or tool arguments to the planner. */
+function blockedLine(calls: readonly BlockedCall[]): string {
+  const limit = 8;
+  const summaries = calls.slice(0, limit).map(({ function: call }) => {
+    if (call.name !== "branch") return call.name.slice(0, 160);
+
+    let args: { intent?: unknown; code?: unknown } | null;
+    try {
+      args = JSON.parse(call.arguments);
+    } catch {
+      return "branch (invalid JSON arguments)";
+    }
+    const intent = typeof args?.intent === "string" ? args.intent.trim().replace(/\s+/g, " ") : "";
+    if (intent) return `branch (${intent.length > 160 ? intent.slice(0, 159) + "…" : intent})`;
+
+    // Recognise direct tools.name(...) mentions when the model omitted its optional label.
+    const names = typeof args?.code === "string"
+      ? [...new Set(Array.from(args.code.matchAll(/\btools\s*\.\s*([\w$]+)\s*\(/g), (match) => match[1]))].join(", ")
+      : "";
+    if (!names) return "branch (no intent supplied)";
+    return `branch (mentions ${names.length > 160 ? names.slice(0, 159) + "…" : names})`;
+  });
+  if (calls.length > limit) summaries.push(`+${calls.length - limit} more`);
+  return `Blocked calls (not run): ${summaries.join("; ")}`;
+}
+
 /** The `Saved:` lines for names created or changed in `step`, or `undefined` when there are none. */
 export function savedLines(store: RefStore, step: number): string | undefined {
   const rows: string[] = [];
@@ -83,7 +116,7 @@ export function savedLines(store: RefStore, step: number): string | undefined {
  * Finalises an executor report (orchestrate-engine §5.4, A-14): validates its references (one
  * repair request when `repair` is given, else each invalid reference becomes `[invalid ref: …]`),
  * caps the model-written text, then appends `Changed:`, `Budget: exhausted` (when applicable),
- * `Saved:` and `Step: sN`.
+ * the blocked call summaries (if any), `Saved:` and `Step: sN`.
  * @param input - report text, store, step, changes and the optional repair callback
  * @returns the final text and whether a repair turn was used
  */
@@ -103,7 +136,9 @@ export async function finaliseReport(input: FinaliseInput): Promise<FinalisedRep
   if (issues.length) text = replaceInvalid(text, issues);
   text = capText(text.trim(), input.maxChars ?? REPORT_MAX_CHARS);
   const lines = [text, changedLine(input.changed)];
-  if (input.exhausted) lines.push("Budget: exhausted");
+  const blockedCalls = input.blockedCalls ?? [];
+  if (input.exhausted || blockedCalls.length) lines.push("Budget: exhausted");
+  if (blockedCalls.length) lines.push(blockedLine(blockedCalls));
   const saved = savedLines(input.store, input.step);
   if (saved) lines.push(saved);
   lines.push(`Step: s${input.step}`);
