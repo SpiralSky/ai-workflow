@@ -39230,9 +39230,7 @@ var NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var RESERVED = /^s\d+$/;
 var TOKEN_CHAR = /[^\s`'"<>]/;
 var WORD_START = /[\s(\[{"'`<,;:]/;
-var FENCED_CODE = /^ {0,3}(`{3,})[^`\r\n]*(?:\r?\n|$)[\s\S]*?(?:^ {0,3}\1`*[ \t]*\r?$|(?![\s\S]))/gm;
 var INLINE_CODE = /(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g;
-var PYTHON_DECORATOR_LINES = /^(?=([ \t]*)@)(?:\1@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\([^\r\n]*\))?[ \t]*(?:#[^\r\n]*)?\r?\n)+(?=^\1(?:async[ \t]+def|def|class)[ \t]+[A-Za-z_]\w*[ \t]*[(:\[])/gm;
 var COMMON_DECORATORS = /* @__PURE__ */ new Set(["property", "staticmethod", "classmethod", "dataclass"]);
 function isValidName(name) {
   return NAME.test(name) && !RESERVED.test(name);
@@ -39256,29 +39254,118 @@ function classify(body) {
   }
   return { kind: "malformed", reason: "not a step, call, name or path (a root file is written @./name)" };
 }
+function findFencedCodeSpans(text2) {
+  const spans = [];
+  let opener;
+  for (const line of text2.matchAll(/([^\r\n]*)(?:\r\n?|\n|$)/g)) {
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/s.exec(line[1]);
+    if (!fence) continue;
+    const marker = fence[1];
+    const tail = fence[2];
+    if (opener) {
+      if (marker.startsWith(opener.marker) && /^[ \t]*$/.test(tail)) {
+        spans.push({ start: opener.start, end: line.index + line[0].length });
+        opener = void 0;
+      }
+    } else if (marker[0] === "~" || !tail.includes("`")) {
+      opener = { start: line.index, marker };
+    }
+  }
+  if (opener) spans.push({ start: opener.start, end: text2.length });
+  return spans;
+}
+function findPythonArgumentEnd(text2, start) {
+  const closers = [")"];
+  let quote = "";
+  for (let i = start + 1; i < text2.length; i++) {
+    const char = text2[i];
+    if (quote) {
+      if (char === "\\") i += text2.startsWith("\r\n", i + 1) ? 2 : 1;
+      else if (text2.startsWith(quote, i)) {
+        i += quote.length - 1;
+        quote = "";
+      } else if (quote.length === 1 && (char === "\r" || char === "\n")) {
+        return -1;
+      }
+      continue;
+    }
+    switch (char) {
+      case '"':
+      case "'":
+        quote = text2.startsWith(char.repeat(3), i) ? char.repeat(3) : char;
+        i += quote.length - 1;
+        break;
+      case "#":
+        while (i + 1 < text2.length && text2[i + 1] !== "\r" && text2[i + 1] !== "\n") i++;
+        break;
+      case "(":
+        closers.push(")");
+        break;
+      case "[":
+        closers.push("]");
+        break;
+      case "{":
+        closers.push("}");
+        break;
+      case ")":
+      case "]":
+      case "}":
+        if (char !== closers.pop()) return -1;
+        if (closers.length === 0) return i + 1;
+        break;
+    }
+  }
+  return -1;
+}
+function findPythonDecoratorSpans(text2) {
+  const head = /^([ \t]*)@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*[ \t]*/gm;
+  const tail = /[ \t]*(?:#[^\r\n]*)?(?:\r\n?|\n)/y;
+  const definition = /(?:async[ \t]+def|def|class)[ \t]+[A-Za-z_]\w*[ \t]*[(:\[]/y;
+  const spans = [];
+  let stackStart = 0;
+  let stackEnd = -1;
+  let indentation = "";
+  for (const match of text2.matchAll(head)) {
+    if (match.index < stackEnd) continue;
+    const argsStart = match.index + match[0].length;
+    const argsEnd = text2[argsStart] === "(" ? findPythonArgumentEnd(text2, argsStart) : argsStart;
+    if (argsEnd < 0) continue;
+    tail.lastIndex = argsEnd;
+    if (!tail.test(text2)) continue;
+    if (match.index !== stackEnd || match[1] !== indentation) {
+      stackStart = match.index;
+      indentation = match[1];
+    }
+    stackEnd = tail.lastIndex;
+    definition.lastIndex = stackEnd + indentation.length;
+    if (text2.startsWith(indentation, stackEnd) && definition.test(text2)) {
+      spans.push({ start: stackStart, end: stackEnd });
+    }
+  }
+  return spans;
+}
 function mapCodeAndProse(text2, prose, code, allowInlineRefs = false) {
   const outsideFence = (part) => {
-    const spans = [...part.matchAll(PYTHON_DECORATOR_LINES)];
+    const spans = findPythonDecoratorSpans(part);
     for (const span of part.matchAll(INLINE_CODE)) {
-      if (!allowInlineRefs || !/^@[^\s`'"<>]+$/.test(span[2])) spans.push(span);
+      if (!allowInlineRefs || !/^@[^\s`'"<>]+$/.test(span[2])) spans.push({ start: span.index, end: span.index + span[0].length });
     }
-    spans.sort((left, right) => left.index - right.index);
+    spans.sort((left, right) => left.start - right.start);
     let result2 = "";
     let start2 = 0;
     for (const span of spans) {
-      const end = span.index + span[0].length;
-      if (end <= start2) continue;
-      if (span.index > start2) result2 += prose(part.slice(start2, span.index));
-      result2 += code(part.slice(Math.max(start2, span.index), end));
-      start2 = end;
+      if (span.end <= start2) continue;
+      if (span.start > start2) result2 += prose(part.slice(start2, span.start));
+      result2 += code(part.slice(Math.max(start2, span.start), span.end));
+      start2 = span.end;
     }
     return result2 + prose(part.slice(start2));
   };
   let result = "";
   let start = 0;
-  for (const fence of text2.matchAll(FENCED_CODE)) {
-    result += outsideFence(text2.slice(start, fence.index)) + code(fence[0]);
-    start = fence.index + fence[0].length;
+  for (const fence of findFencedCodeSpans(text2)) {
+    result += outsideFence(text2.slice(start, fence.start)) + code(text2.slice(fence.start, fence.end));
+    start = fence.end;
   }
   return result + outsideFence(text2.slice(start));
 }

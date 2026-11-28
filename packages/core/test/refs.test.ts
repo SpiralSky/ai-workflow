@@ -180,6 +180,68 @@ test("rendering unescapes the instruction while keeping literal code and resolve
   assert.equal((await resolveRef(ctx, { ref: "@property" })).text, "saved @@ content");
 });
 
+test("tilde and backtick fences keep their own markers and closing lengths", async () => {
+  const tildeFence = [
+    "   ~~~~ python `literal info`",
+    '@unknown "@@"',
+    "```",
+    "`@stillInside`",
+    "~~~",
+    "~~~~ with trailing text",
+    "    ~~~~",
+    "@stillInside @@",
+    "  ~~~~~ \t",
+  ].join("\r\n");
+  const backtickFence = ["```python", "~~~", "@inside @@", "```"].join("\n");
+  const toEOF = "~~~python\n@unclosed @@";
+  const text = [tildeFence, "Use @s2 and @@escape.", backtickFence, toEOF].join("\n");
+  const expected = text.replace("@@escape", "@escape");
+
+  assert.equal(unescapeAt(text), expected);
+  const tokens = extractRefs(text);
+  assert.deepEqual(tokens.map((token) => token.raw), ["@s2"]);
+  assert.equal(tokens[0]?.start, text.indexOf("@s2"));
+  const rendered = await renderReferences({ store: fixture(), reader: reader({}) }, text);
+  assert.ok(rendered.text.startsWith(expected + "\n\n"));
+  assert.deepEqual(rendered.records.map((record) => record.ref), ["@s2"]);
+});
+
+test("a backtick fence opener cannot contain a backtick in its info string", () => {
+  const text = "```python`invalid\n@s2 @@";
+  assert.deepEqual(kinds(text), ["step:@s2"]);
+  assert.equal(unescapeAt(text), "```python`invalid\n@s2 @");
+});
+
+test("multiline Python decorator stacks are literal through extraction and rendering", async () => {
+  const decorators = [
+    "  @registry.decorator(",
+    String.raw`      tag="@@ @unknown \" ]",`,
+    "      values=[make(({'key': ('@nested',)},))], # ) ] } @comment @@",
+    '      doc="""',
+    "  @insideString ) ] } @@",
+    "  def fake():",
+    '      """,',
+    "  )  # @afterCall @@",
+    "  @other('@@')",
+    "  @last",
+    "  async def method(self): pass",
+  ].join("\r\n");
+  const text = "Before @@escape.\n" + decorators + "\nThen use @s2 and @@escape.";
+  const expected = text.replaceAll("@@escape", "@escape");
+
+  assert.equal(unescapeAt(text), expected);
+  assert.deepEqual(kinds(text), ["step:@s2"]);
+  const rendered = await renderReferences({ store: fixture(), reader: reader({}) }, text);
+  assert.ok(rendered.text.startsWith(expected + "\n\n"));
+  assert.deepEqual(rendered.records.map((record) => record.ref), ["@s2"]);
+});
+
+test("decorators require an adjacent definition at the same indentation", () => {
+  assert.deepEqual(kinds("@value\n\ndef f(): pass"), ["named:@value"]);
+  assert.deepEqual(kinds("  @value\ndef f(): pass"), ["named:@value"]);
+  assert.deepEqual(kinds("@value(\n  ]\n)\nclass C: pass").map((token) => token.split(":")[0]), ["malformed"]);
+});
+
 test("named summaries and live handle", async () => {
   const store = fixture();
   store.setNamed("big", "z".repeat(5000), 1, "five thousand zeds");

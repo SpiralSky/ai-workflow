@@ -25,12 +25,8 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RESERVED = /^s\d+$/;
 const TOKEN_CHAR = /[^\s`'"<>]/;
 const WORD_START = /[\s(\[{"'`<,;:]/;
-// A closing fence has at least as many backticks as the opener; an unclosed fence runs to EOF.
-const FENCED_CODE = /^ {0,3}(`{3,})[^`\r\n]*(?:\r?\n|$)[\s\S]*?(?:^ {0,3}\1`*[ \t]*\r?$|(?![\s\S]))/gm;
 // Inline spans use matching runs of backticks, including runs longer than one character.
 const INLINE_CODE = /(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g;
-// A bare Python decorator stack immediately precedes a definition at the same indentation.
-const PYTHON_DECORATOR_LINES = /^(?=([ \t]*)@)(?:\1@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\([^\r\n]*\))?[ \t]*(?:#[^\r\n]*)?\r?\n)+(?=^\1(?:async[ \t]+def|def|class)[ \t]+[A-Za-z_]\w*[ \t]*[(:\[])/gm;
 const COMMON_DECORATORS = new Set(["property", "staticmethod", "classmethod", "dataclass"]);
 
 /** True when `name` is a legal named-value name (not reserved for steps). */
@@ -59,6 +55,102 @@ function classify(body: string): RefBody {
   return { kind: "malformed", reason: "not a step, call, name or path (a root file is written @./name)" };
 }
 
+
+type LiteralSpan = { start: number; end: number };
+
+/** Finds CommonMark-style fences, keeping their contents opaque until a matching closer. */
+function findFencedCodeSpans(text: string): LiteralSpan[] {
+  const spans: LiteralSpan[] = [];
+  let opener: { start: number; marker: string } | undefined;
+  for (const line of text.matchAll(/([^\r\n]*)(?:\r\n?|\n|$)/g)) {
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/s.exec(line[1]!);
+    if (!fence) continue;
+    const marker = fence[1]!;
+    const tail = fence[2]!;
+    if (opener) {
+      if (marker.startsWith(opener.marker) && /^[ \t]*$/.test(tail)) {
+        spans.push({ start: opener.start, end: line.index + line[0].length });
+        opener = undefined;
+      }
+    } else if (marker[0] === "~" || !tail.includes("`")) {
+      opener = { start: line.index, marker };
+    }
+  }
+  if (opener) spans.push({ start: opener.start, end: text.length });
+  return spans;
+}
+
+/** Returns the offset after a decorator's closing paren, or -1 for unbalanced arguments. */
+function findPythonArgumentEnd(text: string, start: number): number {
+  const closers = [")"];
+  let quote = "";
+  for (let i = start + 1; i < text.length; i++) {
+    const char = text[i]!;
+    if (quote) {
+      // Escaped delimiters (including CRLF continuations) do not end a string.
+      if (char === "\\") i += text.startsWith("\r\n", i + 1) ? 2 : 1;
+      else if (text.startsWith(quote, i)) {
+        i += quote.length - 1;
+        quote = "";
+      } else if (quote.length === 1 && (char === "\r" || char === "\n")) {
+        return -1;
+      }
+      continue;
+    }
+    switch (char) {
+      case '"':
+      case "'":
+        quote = text.startsWith(char.repeat(3), i) ? char.repeat(3) : char;
+        i += quote.length - 1;
+        break;
+      case "#":
+        while (i + 1 < text.length && text[i + 1] !== "\r" && text[i + 1] !== "\n") i++;
+        break;
+      case "(": closers.push(")"); break;
+      case "[": closers.push("]"); break;
+      case "{": closers.push("}"); break;
+      case ")":
+      case "]":
+      case "}":
+        if (char !== closers.pop()) return -1;
+        if (closers.length === 0) return i + 1;
+        break;
+    }
+  }
+  return -1;
+}
+
+/** Finds adjacent decorator stacks followed by a definition at the same indentation. */
+function findPythonDecoratorSpans(text: string): LiteralSpan[] {
+  const head = /^([ \t]*)@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*[ \t]*/gm;
+  const tail = /[ \t]*(?:#[^\r\n]*)?(?:\r\n?|\n)/y;
+  const definition = /(?:async[ \t]+def|def|class)[ \t]+[A-Za-z_]\w*[ \t]*[(:\[]/y;
+  const spans: LiteralSpan[] = [];
+  let stackStart = 0;
+  let stackEnd = -1;
+  let indentation = "";
+  for (const match of text.matchAll(head)) {
+    // Successful calls may cover apparent decorators inside their strings or arguments.
+    if (match.index < stackEnd) continue;
+    const argsStart = match.index + match[0].length;
+    const argsEnd = text[argsStart] === "(" ? findPythonArgumentEnd(text, argsStart) : argsStart;
+    if (argsEnd < 0) continue;
+    tail.lastIndex = argsEnd;
+    if (!tail.test(text)) continue;
+
+    if (match.index !== stackEnd || match[1] !== indentation) {
+      stackStart = match.index;
+      indentation = match[1]!;
+    }
+    stackEnd = tail.lastIndex;
+    definition.lastIndex = stackEnd + indentation.length;
+    if (text.startsWith(indentation, stackEnd) && definition.test(text)) {
+      spans.push({ start: stackStart, end: stackEnd });
+    }
+  }
+  return spans;
+}
+
 /**
  * Transforms prose and literal code separately. Fences take priority, so inline spans
  * cannot cross them. Reference extraction can treat single-ref inline spans as prose.
@@ -70,28 +162,27 @@ function mapCodeAndProse(
   allowInlineRefs = false,
 ): string {
   const outsideFence = (part: string) => {
-    const spans = [...part.matchAll(PYTHON_DECORATOR_LINES)];
+    const spans = findPythonDecoratorSpans(part);
     for (const span of part.matchAll(INLINE_CODE)) {
-      if (!allowInlineRefs || !/^@[^\s`'"<>]+$/.test(span[2]!)) spans.push(span);
+      if (!allowInlineRefs || !/^@[^\s`'"<>]+$/.test(span[2]!)) spans.push({ start: span.index, end: span.index + span[0].length });
     }
-    spans.sort((left, right) => left.index - right.index);
+    spans.sort((left, right) => left.start - right.start);
     let result = "";
     let start = 0;
     for (const span of spans) {
-      const end = span.index + span[0].length;
-      if (end <= start) continue;
-      if (span.index > start) result += prose(part.slice(start, span.index));
-      result += code(part.slice(Math.max(start, span.index), end));
-      start = end;
+      if (span.end <= start) continue;
+      if (span.start > start) result += prose(part.slice(start, span.start));
+      result += code(part.slice(Math.max(start, span.start), span.end));
+      start = span.end;
     }
     return result + prose(part.slice(start));
   };
 
   let result = "";
   let start = 0;
-  for (const fence of text.matchAll(FENCED_CODE)) {
-    result += outsideFence(text.slice(start, fence.index)) + code(fence[0]);
-    start = fence.index + fence[0].length;
+  for (const fence of findFencedCodeSpans(text)) {
+    result += outsideFence(text.slice(start, fence.start)) + code(text.slice(fence.start, fence.end));
+    start = fence.end;
   }
   return result + outsideFence(text.slice(start));
 }
@@ -107,7 +198,7 @@ function maskLiteralCode(text: string): string {
  * `@@` is a literal `@`. A token runs to whitespace, a quote, a backtick or `<>`; trailing
  * `.,;:)!?]}` is not part of it. A bare `@` is ignored; an unrecognisable token is returned
  * with kind `malformed`. An inline code span can wrap a single reference. Other inline code,
- * fenced blocks and Python decorator lines before a definition are literal.
+ * fenced blocks and Python decorator stacks before a definition are literal.
  * @param text - an instruction or report
  * @param knownNames - when provided, unbound common Python decorators mentioned in prose are literal
  * @returns tokens in text order
