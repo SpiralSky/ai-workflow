@@ -39757,6 +39757,25 @@ function changedLine(c) {
   const parts = [...c.added.map((p) => `${p} (added)`), ...c.modified.map((p) => `${p} (modified)`), ...c.deleted.map((p) => `${p} (deleted)`)];
   return `Changed: ${parts.length ? parts.join(", ") : "none"}`;
 }
+function blockedLine(calls) {
+  const limit = 8;
+  const summaries = calls.slice(0, limit).map(({ function: call }) => {
+    if (call.name !== "branch") return call.name.slice(0, 160);
+    let args;
+    try {
+      args = JSON.parse(call.arguments);
+    } catch {
+      return "branch (invalid JSON arguments)";
+    }
+    const intent = typeof args?.intent === "string" ? args.intent.trim().replace(/\s+/g, " ") : "";
+    if (intent) return `branch (${intent.length > 160 ? intent.slice(0, 159) + "\u2026" : intent})`;
+    const names = typeof args?.code === "string" ? [...new Set(Array.from(args.code.matchAll(/\btools\s*\.\s*([\w$]+)\s*\(/g), (match) => match[1]))].join(", ") : "";
+    if (!names) return "branch (no intent supplied)";
+    return `branch (mentions ${names.length > 160 ? names.slice(0, 159) + "\u2026" : names})`;
+  });
+  if (calls.length > limit) summaries.push(`+${calls.length - limit} more`);
+  return `Blocked calls (not run): ${summaries.join("; ")}`;
+}
 function savedLines(store, step) {
   const rows = [];
   for (const name of store.names()) {
@@ -39789,7 +39808,9 @@ Reply with the corrected report only.`;
   if (issues2.length) text2 = replaceInvalid(text2, issues2);
   text2 = capText(text2.trim(), input2.maxChars ?? REPORT_MAX_CHARS);
   const lines2 = [text2, changedLine(input2.changed)];
-  if (input2.exhausted) lines2.push("Budget: exhausted");
+  const blockedCalls = input2.blockedCalls ?? [];
+  if (input2.exhausted || blockedCalls.length) lines2.push("Budget: exhausted");
+  if (blockedCalls.length) lines2.push(blockedLine(blockedCalls));
   const saved = savedLines(input2.store, input2.step);
   if (saved) lines2.push(saved);
   lines2.push(`Step: s${input2.step}`);
@@ -39992,7 +40013,7 @@ ${notes.join("\n")}` : text2;
   };
   const branch = wrapTools({ branch: runProgram }, reporter).branch;
   let used = 0;
-  let exhausted = false;
+  const blockedCalls = [];
   const request = async () => {
     used++;
     input2.signal?.throwIfAborted();
@@ -40000,6 +40021,7 @@ ${notes.join("\n")}` : text2;
     if (input2.temperature !== void 0) body.temperature = input2.temperature;
     const res = await llm.complete(body);
     const msg = res.response?.choices?.[0]?.message ?? {};
+    if (used >= cap2 && msg.tool_calls?.length) blockedCalls.push(...msg.tool_calls);
     messages.push({ ...msg, role: "assistant" });
     return msg;
   };
@@ -40014,7 +40036,6 @@ ${notes.join("\n")}` : text2;
       break;
     }
     if (used >= cap2) {
-      exhausted = true;
       report = textOf(msg);
       break;
     }
@@ -40033,14 +40054,14 @@ ${notes.join("\n")}` : text2;
       messages.push({ role: "tool", tool_call_id: c.id, content });
     }
   }
-  if (!report) report = exhausted ? "(No report: the turn budget ran out before the executor reported.)" : "(The executor returned an empty report.)";
+  if (!report) report = blockedCalls.length ? "(No report: the turn budget ran out before the executor reported.)" : "(The executor returned an empty report.)";
   const changed = await input2.tracker.end();
   const final = await finaliseReport({
     text: report,
     store,
     step,
     changed,
-    exhausted,
+    blockedCalls,
     pathExists: input2.pathExists,
     maxChars: limits.reportMaxChars,
     repair: used < cap2 ? async (message) => {
@@ -40049,6 +40070,7 @@ ${notes.join("\n")}` : text2;
       return text2 || void 0;
     } : void 0
   });
+  const exhausted = blockedCalls.length > 0;
   const handoff2 = buildHandoff({
     instruction: input2.instruction,
     rendered,
