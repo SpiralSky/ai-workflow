@@ -12619,16 +12619,16 @@ function makeOrganizeImports(sc) {
 function makeRenameSymbol(sc) {
   return {
     name: "renameSymbol",
-    description: "Rename a function, class, method, variable, parameter or attribute and update every reference and import. Point at it with symbol, or path plus name/line/col.",
+    description: "Rename a Python symbol and update references, imports, and static __all__ exports. Report remaining string/comment mentions. Target with symbol or path plus name/line/col.",
     parameters: objectSchema({
       ...TARGET_PROPS,
       newName: { type: "string", description: "The new identifier." },
       dryRun: DRY_RUN
     }, ["newName"]),
-    returns: `{ ${CHANGE_RETURNS}; unsure?: { path: string; line: number }[] }`,
+    returns: `{ ${CHANGE_RETURNS}; unsure?: { path: string; line: number }[]; textOccurrences: { path: string; line: number; text: string }[] }`,
     meta: {
       whenToUse: "Rename a Python name across the whole workspace, including imports and keyword arguments. Overriding methods are renamed with the method.",
-      whenNotToUse: "Not for renaming text in strings, comments or non-Python files, or a one-off change (use edit). Not for module files (use moveModule).",
+      whenNotToUse: "Use edit for ordinary strings, comments, non-Python files, or a one-off change. Use moveModule for module files.",
       examples: ["rename pkg/util.py#slugify to make_slug", "rename parameter sep to separator on line 3 of pkg/util.py"],
       category: "refactor",
       effect: "write",
@@ -39235,6 +39235,10 @@ var NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var RESERVED = /^s\d+$/;
 var TOKEN_CHAR = /[^\s`'"<>]/;
 var WORD_START = /[\s(\[{"'`<,;:]/;
+var FENCED_CODE = /^ {0,3}(`{3,})[^`\r\n]*(?:\r?\n|$)[\s\S]*?(?:^ {0,3}\1`*[ \t]*\r?$|(?![\s\S]))/gm;
+var INLINE_CODE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g;
+var PYTHON_DECORATOR_LINES = /^(?=([ \t]*)@)(?:\1@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\([^\r\n]*\))?[ \t]*(?:#[^\r\n]*)?\r?\n)+(?=^\1(?:async[ \t]+def|def|class)[ \t]+[A-Za-z_]\w*[ \t]*[(:\[])/gm;
+var COMMON_DECORATORS = /* @__PURE__ */ new Set(["property", "staticmethod", "classmethod", "dataclass"]);
 function isValidName(name) {
   return NAME.test(name) && !RESERVED.test(name);
 }
@@ -39257,23 +39261,40 @@ function classify(body) {
   }
   return { kind: "malformed", reason: "not a step, call, name or path (a root file is written @./name)" };
 }
-function extractRefs(text2) {
+function maskLiteralCode(text2) {
+  const blank = (code) => code.replace(/[^\r\n]/g, " ");
+  const prose = (part) => part.replace(INLINE_CODE, blank).replace(PYTHON_DECORATOR_LINES, blank);
+  let masked = "";
+  let start = 0;
+  for (const fence of text2.matchAll(FENCED_CODE)) {
+    masked += prose(text2.slice(start, fence.index)) + blank(fence[0]);
+    start = fence.index + fence[0].length;
+  }
+  return masked + prose(text2.slice(start));
+}
+function extractRefs(text2, knownNames) {
   const out = [];
-  for (let i = 0; i < text2.length; i++) {
-    if (text2[i] !== "@") continue;
+  const masked = maskLiteralCode(text2);
+  for (let i = masked.indexOf("@"); i !== -1; i = masked.indexOf("@", i + 1)) {
     if (text2[i + 1] === "@") {
       i++;
       continue;
     }
     if (i > 0 && !WORD_START.test(text2[i - 1])) continue;
     let j = i + 1;
-    while (j < text2.length && TOKEN_CHAR.test(text2[j])) j++;
+    while (j < masked.length && TOKEN_CHAR.test(masked[j])) j++;
     const raw = text2.slice(i, j).replace(/[.,;:)!?\]}]+$/, "");
     if (raw.length <= 1) continue;
-    out.push({ raw, start: i, end: i + raw.length, ...classify(raw.slice(1)) });
+    const body = raw.slice(1);
+    const name = body.split("(", 1)[0];
+    const literalDecorator = knownNames && COMMON_DECORATORS.has(name) && (body !== name || !knownNames.includes(name));
+    if (!literalDecorator) out.push({ raw, start: i, end: i + raw.length, ...classify(body) });
     i += raw.length - 1;
   }
   return out;
+}
+function unescapeAt(text2) {
+  return text2.replace(/@@/g, "@");
 }
 function listValidRefs(store) {
   const out = [];
@@ -39663,7 +39684,8 @@ async function renderReferences(ctx, instruction) {
   const handles = [];
   const records = [];
   const seen = /* @__PURE__ */ new Set();
-  for (const t of extractRefs(instruction)) {
+  const knownNames = ctx.store.names();
+  for (const t of extractRefs(instruction, knownNames)) {
     if (seen.has(t.raw)) continue;
     seen.add(t.raw);
     const r = await renderOne(ctx, t, false);
@@ -39671,7 +39693,7 @@ async function renderReferences(ctx, instruction) {
     if (r.handle) handles.push(r.handle);
     if (r.block === void 0) continue;
     inline.push({ ref: t.raw, text: r.block });
-    for (const n of extractRefs(r.block.slice(r.block.indexOf(":\n") + 2))) {
+    for (const n of extractRefs(r.block.slice(r.block.indexOf(":\n") + 2), knownNames)) {
       if (seen.has(n.raw)) continue;
       seen.add(n.raw);
       try {
@@ -39682,7 +39704,7 @@ async function renderReferences(ctx, instruction) {
       }
     }
   }
-  const parts = [instruction];
+  const parts = [unescapeAt(instruction)];
   if (inline.length) parts.push(inline.map((i) => i.text).join("\n\n"));
   if (handles.length) parts.push("Handles (fetch with resolve):\n" + handles.join("\n"));
   return { text: parts.join("\n\n"), inline, handles, records };
@@ -40090,6 +40112,8 @@ ${notes.join("\n")}` : text2;
 var PLANNER_RESOLVE_MAX_CHARS = 4e3;
 var errText2 = (e) => e instanceof Error ? e.message : String(e);
 var fail = (text2) => ({ text: text2, isError: true });
+var rejectDo = (text2) => fail(`do validation failed:
+${text2}`);
 function doTool(input2) {
   const { task, registry: registry2 } = input2;
   return {
@@ -40107,16 +40131,18 @@ function doTool(input2) {
     async handle(args, call) {
       call.signal?.throwIfAborted();
       const instruction = args.instruction;
-      if (typeof instruction !== "string" || !instruction.trim()) return fail("do: `instruction` must be a non-empty string");
+      if (typeof instruction !== "string" || !instruction.trim()) return rejectDo("`instruction` must be a non-empty string.");
+      const extra = Object.keys(args).filter((key) => key !== "instruction" && key !== "tools");
+      if (extra.length) return rejectDo(`Unknown arguments: ${extra.join(", ")}. Use only \`instruction\` and optional \`tools\`.`);
       let override;
       if (args.tools !== void 0) {
-        if (!Array.isArray(args.tools) || args.tools.some((t) => typeof t !== "string")) return fail("do: `tools` must be an array of tool names");
+        if (!Array.isArray(args.tools) || args.tools.some((t) => typeof t !== "string")) return rejectDo("`tools` must be an array of tool names.");
         override = args.tools;
         const unknown2 = override.filter((n) => registry2.byName.get(n)?.routing !== "routed");
-        if (unknown2.length) return fail(`do: unknown tools: ${unknown2.join(", ")}. Use names from the tool list, or omit \`tools\` to select automatically.`);
+        if (unknown2.length) return rejectDo(`Unknown tools: ${unknown2.join(", ")}. Use names from the tool list, or omit \`tools\` to select automatically.`);
       }
-      const issues2 = await validateRefs(extractRefs(instruction), task.store, { pathExists: input2.pathExists });
-      if (issues2.length) return fail(formatRefIssues(issues2, task.store));
+      const issues2 = await validateRefs(extractRefs(instruction, task.store.names()), task.store, { pathExists: input2.pathExists });
+      if (issues2.length) return rejectDo(`${formatRefIssues(issues2, task.store)} Use @@ for a literal @ in prose.`);
       const step = task.startStep({ instruction, executor: input2.model });
       let lease;
       try {

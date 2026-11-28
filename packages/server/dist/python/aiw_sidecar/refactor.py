@@ -10,12 +10,15 @@ turns them into the change summary.
 """
 import ast
 import builtins
+import io
 import keyword
 import os
 import re
 import shutil
 import sys
 import tempfile
+import tokenize
+import unicodedata
 
 from . import nav
 from .common import SKIP_DIRS, is_python, rel, resolve, unsupported
@@ -371,17 +374,152 @@ class Unsure:
 
 # ---- renameSymbol --------------------------------------------------------------------------
 
+_STRING_START = re.compile(r"(?i)[rub]*(?P<quote>'''|\"\"\"|'|\")")
+
+
+def _all_items(value):
+    """Yield entries of a literal export sequence, including literal concatenation and unpacking."""
+    if isinstance(value, (ast.List, ast.Tuple)):
+        for item in value.elts:
+            if isinstance(item, ast.Starred):
+                yield from _all_items(item.value)
+            else:
+                yield item
+    elif isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add):
+        yield from _all_items(value.left)
+        yield from _all_items(value.right)
+
+
+def _is_all(node):
+    return isinstance(node, ast.Name) and node.id == "__all__"
+
+
+def _all_entries(node):
+    """Yield explicit entries in module-level __all__ assignments and list mutations."""
+    if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        return
+    if isinstance(node, ast.Assign) and any(_is_all(target) for target in node.targets):
+        yield from _all_items(node.value)
+    elif isinstance(node, ast.AnnAssign) and _is_all(node.target):
+        yield from _all_items(node.value)
+    elif isinstance(node, ast.AugAssign) and _is_all(node.target) and isinstance(node.op, ast.Add):
+        yield from _all_items(node.value)
+    elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+        call = node.value
+        if (isinstance(call.func, ast.Attribute) and _is_all(call.func.value)
+                and len(call.args) == 1 and not call.keywords):
+            if call.func.attr == "append":
+                yield call.args[0]
+            elif call.func.attr == "extend":
+                yield from _all_items(call.args[0])
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case)):
+            yield from _all_entries(child)
+
+
+def _all_spans(text, name):
+    """Locate exact string values in explicit __all__ entries, using token coordinates."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    lines = text.split("\n")
+    return sorted(
+        ((entry.lineno, _char_col(lines[entry.lineno - 1], entry.col_offset)),
+         (entry.end_lineno, _char_col(lines[entry.end_lineno - 1], entry.end_col_offset)))
+        for entry in _all_entries(tree)
+        if isinstance(entry, ast.Constant) and entry.value == name
+    )
+
+
+def _rewrite_all(text, spans, new):
+    """Rewrite just the string tokens in the selected entries, preserving intervening comments."""
+    from rope.base.codeanalyze import ChangeCollector
+
+    starts = [0] + [m.end() for m in re.finditer("\n", text)]
+    edits = ChangeCollector(text)
+    entries = iter(spans)
+    span = next(entries, None)
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if span is None:
+            break
+        if token.type != tokenize.STRING or not span[0] <= token.start < span[1]:
+            continue
+        literal_start = _STRING_START.match(token.string)
+        first = starts[token.start[0] - 1] + token.start[1]
+        last = starts[token.end[0] - 1] + token.end[1]
+        delimiter_len = len(literal_start["quote"])
+        # Adjacent literals share an AST entry. Put the new value in the first and empty the rest.
+        value = new if token.start == span[0] else ""
+        edits.add_change(first + literal_start.end(), last - delimiter_len, value)
+        if token.end == span[1]:
+            span = next(entries, None)
+    return edits.get_changed()
+
+
+def _text_occurrences(s, name):
+    """Return one location per Python source line with the old identifier in a string or comment."""
+    pattern = re.compile(r"(?<!\w)%s(?!\w)" % re.escape(name))
+    results = []
+    sources = (resource for resource in s.project.get_files() if is_python(resource.path))
+    for resource in sorted(sources, key=lambda r: r.path):
+        text = resource.read()
+        if name not in text:
+            continue
+        lines = text.split("\n")
+        found = set()
+        try:
+            for token in tokenize.generate_tokens(io.StringIO(text).readline):
+                if token.type == tokenize.STRING:
+                    content = token.string[_STRING_START.match(token.string).end():]
+                elif token.type in (tokenize.COMMENT, tokenize.FSTRING_MIDDLE):
+                    content = token.string
+                else:
+                    continue
+                for line, fragment in enumerate(content.split("\n"), token.start[0]):
+                    if pattern.search(fragment):
+                        found.add(line)
+        except (SyntaxError, tokenize.TokenError):
+            # An unrelated broken file should not prevent a rename. Keep the tokens we could read.
+            pass
+        results.extend({"path": resource.path, "line": line, "text": lines[line - 1].strip()}
+                       for line in sorted(found))
+    return results
+
+
 def rename_symbol(root, p):
+    from rope.refactor.occurrences import same_pyname
     from rope.refactor.rename import Rename
     new = _need_name(p.get("newName"), "newName")
+    # Python normalizes source identifiers but reads __all__ entries as literal attribute names.
+    new_export = unicodedata.normalize("NFKC", new)
     path, _abs, line, col = nav.target(root, p)
 
     def build(s):
         r = s.resource(path)
-        decide = Unsure(s, path, line, _name_at(s, path, line, col))
+        rename = Rename(s.project, r, s.offset(path, line, col))
+        old = rename.get_old_name()
+        decide = Unsure(s, path, line, old)
+        exports = []
+        for resource in s.project.get_python_files():
+            text = resource.read()
+            if "__all__" in text and _all_spans(text, old):
+                bindings = s.project.get_pymodule(resource).get_attributes()
+                if same_pyname(rename.old_pyname, bindings.get(old)):
+                    exports.append(resource)
         # in_hierarchy only acts on methods: overriding methods are renamed together
-        s.do(Rename(s.project, r, s.offset(path, line, col)).get_changes(new, in_hierarchy=True, unsure=decide))
-        return decide.extra()
+        s.do(rename.get_changes(new, in_hierarchy=True, unsure=decide))
+        for resource in exports:
+            if not resource.exists():
+                continue
+            bindings = s.project.get_pymodule(resource).get_attributes()
+            # An explicit import alias can keep exporting the old name even if its source changed.
+            if old not in bindings and new_export in bindings:
+                text = resource.read()
+                changed = _rewrite_all(text, _all_spans(text, old), new_export)
+                if changed is not None:
+                    resource.write(changed)
+        return {**decide.extra(), "textOccurrences": _text_occurrences(s, old)}
     return run(root, p, build)
 
 
