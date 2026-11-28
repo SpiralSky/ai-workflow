@@ -42,7 +42,7 @@ export interface FinalisedReport {
 
 /** Finds the issues in `text`'s references. */
 async function check(text: string, input: FinaliseInput): Promise<RefIssue[]> {
-  return validateRefs(extractRefs(text), input.store, { pathExists: input.pathExists });
+  return validateRefs(extractRefs(text, input.store.names()), input.store, { pathExists: input.pathExists });
 }
 
 /** Replaces each invalid reference token with `[invalid ref: <reason>]`. */

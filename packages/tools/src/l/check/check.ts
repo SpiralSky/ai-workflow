@@ -17,13 +17,6 @@ const DEFAULT_DIAGNOSTICS = 12;
 const MAX_DIAGNOSTICS = 40;
 const MESSAGE_LIMIT = 320;
 
-/** Sorts errors ahead of warnings and informational diagnostics. */
-function severityRank(severity: string): number {
-  if (severity === "error") return 0;
-  if (severity === "warning") return 1;
-  return 2;
-}
-
 /** `check`: pyright type check and ruff lint as structured diagnostics. */
 export function makeCheck(sc?: Sidecar): ToolDef {
   return {
@@ -61,7 +54,6 @@ export function makeCheck(sc?: Sidecar): ToolDef {
       };
       const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
       const details = diagnostics
-        .toSorted((a, b) => severityRank(a.severity) - severityRank(b.severity))
         .slice(0, limit)
         .map((d) => d.message.length <= MESSAGE_LIMIT ? d : {
           ...d, message: d.message.slice(0, MESSAGE_LIMIT - 1) + "…",

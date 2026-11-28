@@ -28,7 +28,7 @@ const WORD_START = /[\s(\[{"'`<,;:]/;
 // A closing fence has at least as many backticks as the opener; an unclosed fence runs to EOF.
 const FENCED_CODE = /^ {0,3}(`{3,})[^`\r\n]*(?:\r?\n|$)[\s\S]*?(?:^ {0,3}\1`*[ \t]*\r?$|(?![\s\S]))/gm;
 // Inline spans use matching runs of backticks, including runs longer than one character.
-const INLINE_CODE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g;
+const INLINE_CODE = /(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g;
 // A bare Python decorator stack immediately precedes a definition at the same indentation.
 const PYTHON_DECORATOR_LINES = /^(?=([ \t]*)@)(?:\1@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\([^\r\n]*\))?[ \t]*(?:#[^\r\n]*)?\r?\n)+(?=^\1(?:async[ \t]+def|def|class)[ \t]+[A-Za-z_]\w*[ \t]*[(:\[])/gm;
 const COMMON_DECORATORS = new Set(["property", "staticmethod", "classmethod", "dataclass"]);
@@ -62,7 +62,10 @@ function classify(body: string): RefBody {
 /** Masks code without moving token offsets. Inline spans cannot cross a fenced block. */
 function maskLiteralCode(text: string): string {
   const blank = (code: string) => code.replace(/[^\r\n]/g, " ");
-  const prose = (part: string) => part.replace(INLINE_CODE, blank).replace(PYTHON_DECORATOR_LINES, blank);
+  const prose = (part: string) => part
+    .replace(INLINE_CODE, (span, _ticks: string, content: string) =>
+      /^@[^\s`'"<>]+$/.test(content) ? span : blank(span))
+    .replace(PYTHON_DECORATOR_LINES, blank);
   let masked = "";
   let start = 0;
   for (const fence of text.matchAll(FENCED_CODE)) {
@@ -77,7 +80,8 @@ function maskLiteralCode(text: string): string {
  * word (start of text or after whitespace or one of `([{"'` + backtick + `<,;:`), so `a@b.com` is plain text;
  * `@@` is a literal `@`. A token runs to whitespace, a quote, a backtick or `<>`; trailing
  * `.,;:)!?]}` is not part of it. A bare `@` is ignored; an unrecognisable token is returned
- * with kind `malformed`. Markdown code and Python decorator lines before a definition are literal.
+ * with kind `malformed`. An inline code span can wrap a single reference. Other inline code,
+ * fenced blocks and Python decorator lines before a definition are literal.
  * @param text - an instruction or report
  * @param knownNames - when provided, unbound common Python decorators mentioned in prose are literal
  * @returns tokens in text order

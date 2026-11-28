@@ -34,7 +34,7 @@ test("check: forwards scope, puts errors first and keeps total counts when clipp
     ...warning, line: 5, severity: "error", code: "reportReturnType", message: "🧪".repeat(2000), source: "pyright",
   };
   const counts = { warning: 500, error: 1 };
-  const call = t.mock.method(sidecar, "call", async () => ({ diagnostics: [warning, error], counts }));
+  const call = t.mock.method(sidecar, "call", async () => ({ diagnostics: [error, warning], counts }));
   const check = catalog("L", { root, sidecar }).find((tool) => tool.name === "check")!;
   const ctx = ctxOf(root);
   const result = await check.fn({ path: "./pkg/bad.py", kinds: ["types", "lint"], maxDiagnostics: 1 }, ctx) as {
@@ -77,15 +77,26 @@ test("check: kinds filter, whole workspace, clean file", { skip: skipReason }, a
   await assert.rejects(run("check", { kinds: ["bogus"] }), /unknown kind/);
 });
 
-test("check: caps diagnostics with a truncated hint", { skip: skipReason }, async () => {
-  const many = makeWorkspace({ "m.py": Array.from({ length: 70 }, (_, i) => `import mod${i}`).join("\n") + "\n" });
-  const sc2 = new Sidecar({ root: many, env: venvEnv() });
+test("check: sidecar keeps late errors ahead of warnings at its cap", { skip: skipReason }, async () => {
+  const many = makeWorkspace({
+    "a_warnings.py": Array.from({ length: 501 }, (_, i) => `import os as mod${i}`).join("\n") + "\n",
+    "z_error.py": BAD,
+  });
+  const sidecar = new Sidecar({ root: many, env: venvEnv() });
   try {
-    const t = catalog("L", { root: many, sidecar: sc2 }).find((x) => x.name === "check")!;
-    const r: any = await t.fn({ kinds: ["lint"] }, ctxOf(many));
-    assert.ok(r.diagnostics.length <= 40);
-    assert.match(r.truncated, /showing \d+ of 70/);
-  } finally { sc2.close(); }
+    const result = await sidecar.call("check", {}) as {
+      diagnostics: { severity: string; path: string; line: number }[];
+      counts: Record<string, number>;
+      truncated: string;
+    };
+    assert.deepEqual(result.counts, { error: 1, warning: 502 });
+    assert.equal(result.diagnostics.length, 500);
+    const { severity, path } = result.diagnostics[0]!;
+    assert.deepEqual([severity, path], ["error", "z_error.py"]);
+    assert.deepEqual(result.diagnostics.slice(1).map((d) => [d.severity, d.path, d.line]),
+      Array.from({ length: 499 }, (_, i) => ["warning", "a_warnings.py", i + 1]));
+    assert.match(result.truncated, /showing 500 of 503/);
+  } finally { sidecar.close(); }
 });
 
 test("format: configured formatter rewrites files and summarises", { skip: skipReason }, async () => {

@@ -64,7 +64,6 @@ export function makeRunTests(sc?: Sidecar): ToolDef {
       const hiddenTotal = truncated?.match(/^showing \d+ of (\d+) failures;/)?.[1];
       const failureCount = hiddenTotal === undefined ? failed.length : Number(hiddenTotal);
       const details = failed
-        .toSorted((a, b) => Number(b.kind === "error") - Number(a.kind === "error"))
         .slice(0, limit)
         .map((f) => ({
           id: f.id, kind: f.kind, location: f.location,

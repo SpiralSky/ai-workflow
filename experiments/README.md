@@ -30,7 +30,8 @@ problem manifests, then calls the runner's `resolveConfig` and `expandJobs`. Its
 contains resolved configurations, jobs, argument arrays and shell-quoted commands. It reads
 no account credentials, creates no runs and performs no admission, container or network calls.
 It is a planning check, not evidence that a paid run is admitted or affordable. No history-based
-cost projection is made; the live CLI performs its own preflight. There is no new runner mode,
+cost projection is made; the live CLI performs its own preflight. The printed OpenAI commands
+omit `--temperature`. There is no new runner mode,
 `--config`, `--dry-run` or `--service-tier` option.
 
 | Preset | Treatment | Tasks / repetitions | Budget |
@@ -193,6 +194,9 @@ npx aiw report <run-dir>... --name <report-name>
 
 Modes are `baseline`, `branch-only`, `orchestrate`; `compare` expands to all three. Use `--tools L`
 for the large-task tool tier. All roles and failed attempts count against one run budget.
-`aiw selection check` provides the offline selection gate; consult usage for its options.
+Use `aiw selection check --tools S` or `aiw selection check --tools L` to prepare the report for
+the corresponding evaluation tier. The default is L. With the shipped cases, S checks only cases
+whose tool references exist in S. The default size sweep includes the unpadded tier and the
+50, 200 and 1000 targets. Use `--catalog` for explicit sizes.
 `aiw view` serves results and automatically opens a browser, so use it only in an intended
 graphical session. No GUI command is needed for package tests or admission.

@@ -181,6 +181,7 @@ def run_tests(root, params):
         return {"passed": 0, "skipped": 0, "failed": []}
     res = _result_of(execution.run_child(root, "tests", {"units": units}, timeout, out_cap=600), "tests", timeout)
     _last_failed = list(dict.fromkeys(f["id"] for f in res["failed"]))
+    res["failed"].sort(key=lambda f: f["kind"] != "error")
     if len(res["failed"]) > MAX_FAILED:
         res["truncated"] = "showing %d of %d failures; use target to narrow" % (MAX_FAILED, len(res["failed"]))
         res["failed"] = res["failed"][:MAX_FAILED]

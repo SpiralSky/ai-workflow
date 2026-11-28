@@ -34,7 +34,6 @@ test("grammar: all forms", () => {
 
 test("grammar: literal @, emails, offsets, malformed", () => {
   assert.deepEqual(kinds("mail a@b.com and @@s2 here"), []);
-  assert.deepEqual(kinds("(`@s1`)"), []);
   const t = extractRefs("x @s5!")[0]!;
   assert.equal(t.start, 2);
   assert.equal(t.end, 5);
@@ -42,9 +41,9 @@ test("grammar: literal @, emails, offsets, malformed", () => {
   assert.deepEqual(kinds("lone @ sign"), []);
 });
 
-test("Markdown code shields references and preserves the offsets of prose references", () => {
+test("Markdown recognises standalone backticked refs and masks other code", () => {
   const text = [
-    "Use ``the `@property` decorator and @s9`` with @s1.",
+    "Use ``the `@property` decorator and @s9`` with (`@s1.c1`), ``@name``, and `@src/p.py#Symbol`. Use `@@escaped` literally.",
     "  ````python",
     "@property",
     "```",
@@ -55,7 +54,13 @@ test("Markdown code shields references and preserves the offsets of prose refere
     "@unclosed",
   ].join("\n");
   const tokens = extractRefs(text);
-  assert.deepEqual(tokens.map((t) => t.raw), ["@s1", "@s2", "@missing"]);
+  assert.deepEqual(tokens.map((t) => [t.kind, t.raw]), [
+    ["call", "@s1.c1"],
+    ["named", "@name"],
+    ["code", "@src/p.py#Symbol"],
+    ["step", "@s2"],
+    ["named", "@missing"],
+  ]);
   for (const token of tokens) assert.equal(text.slice(token.start, token.end), token.raw);
 });
 
@@ -150,7 +155,7 @@ test("rendering unescapes the instruction while keeping literal code and resolve
   const store = fixture();
   store.setNamed("property", "saved @@ content", 1);
   const ctx = { store, reader: reader({}) };
-  const instruction = "Use @@custom, `@property`, and @property.\n```py\n@property\n```";
+  const instruction = "Use @@custom and `@property`.\n```py\n@property\n```";
   const rendered = await renderReferences(ctx, instruction);
   assert.ok(rendered.text.startsWith(instruction.replace("@@custom", "@custom") + "\n\n"));
   assert.deepEqual(rendered.records.map((record) => record.ref), ["@property"]);

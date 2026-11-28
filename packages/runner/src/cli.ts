@@ -20,7 +20,7 @@ import { buildProblems, checkProblems } from "./problems/index.ts";
 import { createTypeSafeDecisionsClient, createDeepSeekClient, createOpenAIClient, createChatGPTAuth, createChatGPTClient, listChatGPTModels } from "@aiw/llm";
 import { boundSubscriptionClient } from "./subscription.ts";
 import { authCommand } from "./auth-cli.ts";
-import { assertRunSelectionGate, loadSelectionReports, runSelectionCheck, tierLCatalogHash } from "./selection-check.ts";
+import { assertRunSelectionGate, loadSelectionReports, runSelectionCheck } from "./selection-check.ts";
 import type { SelectionClassifierSettings } from "./selection-check.ts";
 
 /** Repo root: find upward from this file. */
@@ -48,7 +48,7 @@ Usage:
 
   aiw report  <run-dir>... --name <report-name>
 
-  aiw selection check [--cases <path>] [--catalog 50,200,1000] [--rerank none|classifier] [--name <report-name>]
+  aiw selection check [--tools S|L] [--cases <path>] [--catalog 50,200,1000] [--rerank none|classifier] [--name <report-name>]
                        [--classifier-provider openrouter-decisions|typesafe] [--classifier-model <model>] [--classifier-threshold <0.5..1>] [--budget 0.50]
 
   aiw problems build [<id>...]
@@ -139,7 +139,7 @@ async function evalCommand(argv: string[]): Promise<void> {
   );
 
   const plan = buildPlan(config, root);
-  assertRunSelectionGate({ kind: config.kind, frameworks: config.frameworks, catalogHash: tierLCatalogHash(root),
+  assertRunSelectionGate({ kind: config.kind, frameworks: config.frameworks, tools: config.tier, root,
     reports: loadSelectionReports(root), classifier: config.classifier });
   if (plan.projectedCostUsd !== undefined && plan.projectedCostUsd > config.budgetUsd) {
     process.stderr.write(
@@ -234,14 +234,16 @@ async function reportCommand(argv: string[]): Promise<void> {
 /** Runs the local, network-free-by-default selection check command. */
 async function selectionCommand(argv: string[]): Promise<void> {
   const { values } = parseArgs({ args: argv, options: {
-    cases: { type: "string" }, catalog: { type: "string", default: "50,200,1000" }, rerank: { type: "string", default: "none" }, name: { type: "string" },
+    tools: { type: "string", default: "L" }, cases: { type: "string" }, catalog: { type: "string" }, rerank: { type: "string", default: "none" }, name: { type: "string" },
     "classifier-provider": { type: "string" }, "classifier-model": { type: "string" }, "classifier-threshold": { type: "string" },
     budget: { type: "string", default: "0.50" },
   }, allowPositionals: false });
   const mode = values.rerank;
   if (mode !== "none" && mode !== "classifier") throw new Error("--rerank must be none or classifier");
-  const catalogs = values.catalog!.split(",").map((value) => Number(value));
-  if (catalogs.some((value) => !Number.isInteger(value) || value < 1)) throw new Error("--catalog must be comma-separated positive integers");
+  const tools = values.tools;
+  if (tools !== "S" && tools !== "L") throw new Error("--tools must be S or L");
+  const catalogs = values.catalog?.split(",").map((value) => Number(value));
+  if (catalogs?.some((value) => !Number.isInteger(value) || value < 1)) throw new Error("--catalog must be comma-separated positive integers");
   const budgetUsd = Number(values.budget);
   if (!Number.isFinite(budgetUsd) || budgetUsd <= 0) throw new Error("--budget must be a positive dollar amount");
   const root = repoRoot();
@@ -254,7 +256,7 @@ async function selectionCommand(argv: string[]): Promise<void> {
       provider,
       problems: "smoke",
       mode: "orchestrate[rerank=classifier]",
-      tools: "L",
+      tools,
       reps: 1,
       model: "gpt-6-luna",
       temperature: 0,
@@ -272,7 +274,7 @@ async function selectionCommand(argv: string[]): Promise<void> {
   } else if (values["classifier-provider"] || values["classifier-model"] || values["classifier-threshold"] !== undefined) {
     throw new Error("Classifier settings require --rerank classifier");
   }
-  await runSelectionCheck({ root, casesPath: values.cases, catalogs, rerank: mode, name: values.name, classifier, budgetUsd });
+  await runSelectionCheck({ root, tools, casesPath: values.cases, catalogs, rerank: mode, name: values.name, classifier, budgetUsd });
 }
 
 async function problemsCommand(argv: string[]): Promise<void> {

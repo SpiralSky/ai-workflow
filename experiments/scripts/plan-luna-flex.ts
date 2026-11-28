@@ -40,7 +40,7 @@ export function planPreset(input: unknown, root: string) {
       secondaryModel: "secondary-model", branchContext: "branch-context", secondaryCap: "secondary-cap",
     };
     const argv = Object.entries(flags).flatMap(([key, value]) =>
-      value === false ? [] : [`--${names[key] ?? key}`, String(value)]);
+      value === false || key === "temperature" ? [] : [`--${names[key] ?? key}`, String(value)]);
     const command = ["node", "--import", "tsx", "packages/runner/src/cli.ts", "eval", ...argv]
       .map(token => `'${token.replaceAll("'", "'\\''")}'`).join(" ");
     return { id, config, jobs: expandJobs(config), argv, command };

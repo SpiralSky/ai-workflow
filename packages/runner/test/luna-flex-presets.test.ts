@@ -12,6 +12,7 @@ test("Luna smoke resolves one dev job with explicit all-role budget", () => {
   const plan = planPreset(load("smoke"), root);
   assert.equal(plan.runs.length, 1);
   assert.deepEqual(plan.runs[0]!.jobs, [{ problem: "01-chunk-off-by-one", framework: "baseline", rep: 0 }]);
+  assert.ok(!plan.runs[0]!.argv.includes("--temperature"));
   assert.equal(plan.runs[0]!.config.kind, "dev");
   assert.equal(plan.runs[0]!.config.budgetUsd, 0.5);
   assert.equal(plan.accounting.campaignBudgetUsd, 0.5);
@@ -32,6 +33,7 @@ test("Luna comparison pins identical tasks/models and distinct mode/tool treatme
     assert.deepEqual(run.config.problems, plan.runs[0]!.config.problems);
     assert.ok(run.argv.includes("--secondary-model"));
     assert.ok(run.argv.includes("--budget"));
+    assert.ok(!run.argv.includes("--temperature"));
     assert.ok(!run.argv.includes("--full"));
     assert.ok(!run.argv.includes("--service-tier")); // Flex is fixed by the direct client.
   }

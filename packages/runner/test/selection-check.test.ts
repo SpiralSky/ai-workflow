@@ -1,15 +1,17 @@
 import test from "node:test";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { catalog, toHostDecl } from "@aiw/tools";
 import { buildRegistry, createSelector, noneReranker, isHardNegativeToolName } from "@aiw/core";
-import { assertSelectionGate, assertRunSelectionGate, selectionMisses, runSelectionCheck, validateSelectionCases, type SelectionCheckReport, type SelectionCase } from "../src/selection-check.ts";
+import { assertSelectionGate, assertRunSelectionGate, hashCatalog, selectionMisses, runSelectionCheck, validateSelectionCases, type SelectionCheckReport, type SelectionCase } from "../src/selection-check.ts";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+
+const largeCatalogHash = hashCatalog(buildRegistry(catalog("L", { root: repoRoot }).map(toHostDecl), { warn: () => {} }));
 
 test("shipped cases are valid, unique, and cover every tier-L tool group", () => {
   const names = new Set(catalog("L", { root: repoRoot }).map((tool) => tool.name));
@@ -50,13 +52,13 @@ test("none rerank produces deterministic recall and counts hard negatives", asyn
 test("selection gate checks each rerank variant and covers refusals", () => {
   const report: SelectionCheckReport = {
     format: 1,
-    catalogHash: "hash",
+    catalogHash: largeCatalogHash,
     casesHash: "cases",
     rerank: "none",
     results: [{ n: catalog("L", { root: repoRoot }).length, recall: 0.9, meanShortlistSize: 2, p95ShortlistSize: 3,
       hardNegatives: 0, forbiddenHits: 0, failures: [], judgeCostUsd: 0 }],
   };
-  const base = { kind: "pilot" as const, frameworks: ["orchestrate[rerank=none]"], catalogHash: "hash", casesHash: "cases", reports: [report] };
+  const base = { kind: "pilot" as const, frameworks: ["orchestrate[rerank=none]"], tools: "L" as const, casesHash: "cases", reports: [report] };
   assert.doesNotThrow(() => assertRunSelectionGate(base));
   const classifier = { provider: "typesafe" as const, model: "jev-1.14.0", threshold: 0.8, policy: "noul-v1" as const };
   const classifierReport: SelectionCheckReport = { ...report, rerank: "classifier", classifier };
@@ -73,7 +75,7 @@ test("selection gate checks each rerank variant and covers refusals", () => {
   assert.match(warnings[0]!, /LLM rerank judge itself is not covered/);
   assert.doesNotThrow(() => assertRunSelectionGate({ ...base, kind: "dev", reports: [] }));
   assert.throws(() => assertRunSelectionGate({ ...base, reports: [] }), /aiw selection check --rerank none/);
-  assert.throws(() => assertRunSelectionGate({ ...base, catalogHash: "stale" }), /stale catalog/);
+  assert.throws(() => assertRunSelectionGate({ ...base, reports: [{ ...report, catalogHash: "stale" }] }), /stale catalog/);
   assert.throws(() => assertRunSelectionGate({ ...base, reports: [{ ...report, results: [{ ...report.results[0]!, recall: 0.89 }] }] }), /below 90%/);
   assert.throws(() => assertRunSelectionGate({ ...base,
     frameworks: ["orchestrate[rerank=none]", "orchestrate[rerank=classifier]"], reports: [report], classifier }),
@@ -84,22 +86,42 @@ test("selection gate checks each rerank variant and covers refusals", () => {
 test("selection gate rejects stale cases and uncovered catalog sizes", () => {
   const casesHash = createHash("sha256").update(readFileSync(join(repoRoot, "experiments/selection/cases.json"))).digest("hex");
   const report: SelectionCheckReport = {
-    format: 1, catalogHash: "hash", casesHash, rerank: "none",
+    format: 1, catalogHash: largeCatalogHash, casesHash, rerank: "none",
     results: [{ n: 200, recall: 1, meanShortlistSize: 2, p95ShortlistSize: 2,
       hardNegatives: 0, forbiddenHits: 0, failures: [], judgeCostUsd: 0 }],
   };
-  const base = { report, catalogHash: "hash", casesHash, catalogSize: 200, rerank: "none" as const };
+  const base = { report, catalogHash: largeCatalogHash, casesHash, catalogSize: 200, rerank: "none" as const };
   assert.doesNotThrow(() => assertSelectionGate(base));
   assert.throws(() => assertSelectionGate({ ...base, casesHash: "changed" }), /stale cases hash/);
-  assert.throws(() => assertSelectionGate({ ...base, catalogSize: 1000 }), /requested catalog size 1000/);
+  assert.throws(() => assertSelectionGate({ ...base, catalogSize: 1000 }), /requested catalog size 1000.* --catalog 1000`/);
   assert.throws(() => assertSelectionGate({ ...base, report: { ...report, results: [] } }), /catalog size/);
-  const run = { kind: "pilot" as const, frameworks: ["orchestrate[rerank=none,catalog=200]"], catalogHash: "hash", reports: [report] };
+  const run = { kind: "pilot" as const, frameworks: ["orchestrate[rerank=none,catalog=200]"], tools: "L" as const, reports: [report] };
   assert.doesNotThrow(() => assertRunSelectionGate(run));
   assert.throws(() => assertRunSelectionGate({ ...run, reports: [{ ...report, casesHash: "old" }] }), /stale cases hash/);
   assert.throws(() => assertRunSelectionGate({ ...run, frameworks: ["orchestrate[rerank=none,catalog=1000]"] }), /catalog size 1000/);
   assert.throws(() => assertRunSelectionGate({ ...run, frameworks: [...run.frameworks, "orchestrate[rerank=none,catalog=1000]"] }), /catalog size 1000/);
   assert.doesNotThrow(() => assertRunSelectionGate({ ...run, reports: [{ ...report, casesHash: "old" }, report] }));
   assert.throws(() => assertSelectionGate({ ...base, report: { ...report, results: [{ ...report.results[0]!, recall: NaN }] } }), /below 90%/);
+});
+
+test("tier-S reports satisfy the unpadded S gate and cannot substitute for L", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "aiw-selection-S-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "experiments/selection"), { recursive: true });
+  writeFileSync(join(root, "experiments/selection/cases.json"),
+    readFileSync(join(repoRoot, "experiments/selection/cases.json")));
+  const tools = "S" as const;
+  const size = catalog(tools, { root }).length;
+  const report = await runSelectionCheck({ root, tools, catalogs: [size] });
+  const run = { root, kind: "pilot" as const, frameworks: ["orchestrate[rerank=none]"], tools, reports: [report] };
+  assert.equal(report.results[0]?.n, size);
+  assert.equal(report.results[0]?.recall, 1);
+  assert.doesNotThrow(() => assertRunSelectionGate(run));
+  assert.throws(() => assertRunSelectionGate({ ...run, tools: "L" }), /stale catalog hash/);
+  assert.throws(() => assertRunSelectionGate({ ...run, reports: [{ ...report, catalogHash: largeCatalogHash }] }),
+    /stale catalog hash.* --tools S/);
+  assert.throws(() => assertRunSelectionGate({ ...run, reports: [{ ...report, results: [] }] }),
+    new RegExp(`--tools S --catalog ${size}`));
 });
 
 test("miss accounting distinguishes retrieval, rerank and truncation without counting recovered tools", () => {
@@ -134,7 +156,8 @@ test("shipped none-rerank audit accounts for every missing tool at each catalog 
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const casesPath = join(repoRoot, "experiments/selection/cases.json");
   const cases = JSON.parse(readFileSync(casesPath, "utf8")) as SelectionCase[];
-  const report = await runSelectionCheck({ root, casesPath, catalogs: [50, 200, 1000], rerank: "none" });
+  const report = await runSelectionCheck({ root, casesPath, rerank: "none" });
+  assert.deepEqual(new Set(report.results.map((row) => row.n)), new Set([catalog("L", { root }).length, 50, 200, 1000]));
   for (const row of report.results) {
     assert.equal(row.recall, (cases.length - row.failures.length) / cases.length);
     const misses = row.failures.flatMap((failure) => failure.misses!);

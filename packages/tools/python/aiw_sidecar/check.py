@@ -9,6 +9,7 @@ import tomllib
 from .common import SKIP_DIRS, is_python, rel, resolve, unsupported
 
 MAX_DIAGS = 500
+SEVERITY_RANK = {"error": 0, "warning": 1, "info": 2}
 TIMEOUT = 180
 
 
@@ -79,7 +80,9 @@ def check(root, p):
         diags += _pyright(root, arg)
     if "lint" in kinds:
         diags += _ruff(root, arg)
-    diags.sort(key=lambda d: (d["path"], d["line"], d["col"], d["source"]))
+    diags.sort(key=lambda d: (
+        SEVERITY_RANK.get(d["severity"], 2), d["path"], d["line"], d["col"], d["source"],
+    ))
     counts = {}
     for d in diags:
         counts[d["severity"]] = counts.get(d["severity"], 0) + 1

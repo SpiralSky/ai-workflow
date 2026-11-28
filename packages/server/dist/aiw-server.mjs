@@ -11386,11 +11386,6 @@ function needSidecar(sc) {
 var DEFAULT_DIAGNOSTICS = 12;
 var MAX_DIAGNOSTICS = 40;
 var MESSAGE_LIMIT = 320;
-function severityRank(severity) {
-  if (severity === "error") return 0;
-  if (severity === "warning") return 1;
-  return 2;
-}
 function makeCheck(sc) {
   return {
     name: "check",
@@ -11425,7 +11420,7 @@ function makeCheck(sc) {
       if (args.path) params.path = relPath(ctx.root, resolveInRoot(ctx.root, args.path));
       const { diagnostics, counts } = await sidecar.call("check", params, ctx.signal);
       const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
-      const details = diagnostics.toSorted((a, b) => severityRank(a.severity) - severityRank(b.severity)).slice(0, limit).map((d2) => d2.message.length <= MESSAGE_LIMIT ? d2 : {
+      const details = diagnostics.slice(0, limit).map((d2) => d2.message.length <= MESSAGE_LIMIT ? d2 : {
         ...d2,
         message: d2.message.slice(0, MESSAGE_LIMIT - 1) + "\u2026"
       });
@@ -12827,7 +12822,7 @@ function makeRunTests(sc) {
       const { passed, skipped, failed, truncated } = await sidecar.call("runTests", params, ctx.signal);
       const hiddenTotal = truncated?.match(/^showing \d+ of (\d+) failures;/)?.[1];
       const failureCount = hiddenTotal === void 0 ? failed.length : Number(hiddenTotal);
-      const details = failed.toSorted((a, b) => Number(b.kind === "error") - Number(a.kind === "error")).slice(0, limit).map((f) => ({
+      const details = failed.slice(0, limit).map((f) => ({
         id: f.id,
         kind: f.kind,
         location: f.location,
@@ -39236,7 +39231,7 @@ var RESERVED = /^s\d+$/;
 var TOKEN_CHAR = /[^\s`'"<>]/;
 var WORD_START = /[\s(\[{"'`<,;:]/;
 var FENCED_CODE = /^ {0,3}(`{3,})[^`\r\n]*(?:\r?\n|$)[\s\S]*?(?:^ {0,3}\1`*[ \t]*\r?$|(?![\s\S]))/gm;
-var INLINE_CODE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g;
+var INLINE_CODE = /(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g;
 var PYTHON_DECORATOR_LINES = /^(?=([ \t]*)@)(?:\1@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\([^\r\n]*\))?[ \t]*(?:#[^\r\n]*)?\r?\n)+(?=^\1(?:async[ \t]+def|def|class)[ \t]+[A-Za-z_]\w*[ \t]*[(:\[])/gm;
 var COMMON_DECORATORS = /* @__PURE__ */ new Set(["property", "staticmethod", "classmethod", "dataclass"]);
 function isValidName(name) {
@@ -39263,7 +39258,7 @@ function classify(body) {
 }
 function maskLiteralCode(text2) {
   const blank = (code) => code.replace(/[^\r\n]/g, " ");
-  const prose = (part) => part.replace(INLINE_CODE, blank).replace(PYTHON_DECORATOR_LINES, blank);
+  const prose = (part) => part.replace(INLINE_CODE, (span, _ticks, content) => /^@[^\s`'"<>]+$/.test(content) ? span : blank(span)).replace(PYTHON_DECORATOR_LINES, blank);
   let masked = "";
   let start = 0;
   for (const fence of text2.matchAll(FENCED_CODE)) {
@@ -39758,7 +39753,7 @@ function buildHandoff(input2) {
 // packages/core/src/orchestrate/report.ts
 var REPORT_MAX_CHARS = 2e3;
 async function check2(text2, input2) {
-  return validateRefs(extractRefs(text2), input2.store, { pathExists: input2.pathExists });
+  return validateRefs(extractRefs(text2, input2.store.names()), input2.store, { pathExists: input2.pathExists });
 }
 function replaceInvalid(text2, issues2) {
   let out = text2;

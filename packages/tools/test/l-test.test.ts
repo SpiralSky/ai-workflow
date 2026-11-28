@@ -93,7 +93,7 @@ test("runTests: exact selector, errors first and full failure counts across outp
     message: "x".repeat(2000), excerpt: "y".repeat(2000) + "exception tail",
   };
   const call = t.mock.method(sidecar, "call", async () => ({
-    passed: 4, skipped: 1, failed: [failure, error], truncated: "showing 2 of 210 failures; use target to narrow",
+    passed: 4, skipped: 1, failed: [error, failure], truncated: "showing 2 of 210 failures; use target to narrow",
     stdout: "discard raw output",
   }));
   const tool = catalog("L", { root, sidecar }).find((entry) => entry.name === "runTests")!;
@@ -168,6 +168,33 @@ test("runTests: selection by id, class, nested package, all; import errors repor
   await assert.rejects(run("runTests", { target: "notes.txt" }), /unsupported language: txt/);
   await assert.rejects(run("runTests", { target: "../x.py" }), /path outside workspace/);
   await assert.rejects(run("runTests", { target: "tests", failedOnly: true }), /not both/);
+});
+
+test("runTests: sidecar keeps a late error ahead of assertion failures at its cap", { skip: skipReason }, async () => {
+  const many = makeWorkspace({
+    "test_many.py": [
+      "import unittest",
+      "class TestMany(unittest.TestCase):",
+      ...Array.from({ length: 201 }, (_, i) =>
+        `    def test_fail_${String(i).padStart(3, "0")}(self): self.fail("assertion failed")`),
+      '    def test_z_error(self): raise RuntimeError("late error")',
+      "",
+    ].join("\n"),
+  });
+  const sidecar = new Sidecar({ root: many, env: venvEnv() });
+  try {
+    const result = await sidecar.call("runTests", {}) as {
+      failed: { id: string; kind: string }[];
+      truncated: string;
+    };
+    assert.equal(result.failed.length, 200);
+    const { id, kind } = result.failed[0]!;
+    assert.deepEqual([id, kind], ["test_many.py#TestMany.test_z_error", "error"]);
+    assert.deepEqual(result.failed.slice(1).map((f) => [f.id, f.kind]),
+      Array.from({ length: 199 }, (_, i) =>
+        [`test_many.py#TestMany.test_fail_${String(i).padStart(3, "0")}`, "failure"]));
+    assert.match(result.truncated, /showing 200 of 202 failures/);
+  } finally { sidecar.close(); }
 });
 
 test("runTests: failedOnly re-runs the previous failures", { skip: skipReason }, async () => {

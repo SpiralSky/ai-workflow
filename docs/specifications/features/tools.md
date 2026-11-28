@@ -156,7 +156,8 @@ is left unchanged and listed in `unsure: [{ path, line }]`, so the caller can ch
 | `stressRun` | exec | Run a test or snippet *n* times (optionally in parallel) and report the failure rate and first distinct failures. For flaky/concurrency bugs. |
 
 `runTests` and `bash` overlap in ability (bash can run pytest) but not in output; `runTests`
-`whenToUse` says it is the default for tests and `bash`'s says it is not.
+`whenToUse` says it is the default for tests and `bash`'s says it is not. The Python sidecar
+puts execution errors ahead of assertion failures before capping details.
 
 ### 6.6 `check` — static checks
 
@@ -164,6 +165,8 @@ is left unchanged and listed in `unsure: [{ path, line }]`, so the caller can ch
 |------|--------|---------|
 | `check` | read | Type check and lint a file or the workspace (`kinds: ["types", "lint"]`, default both). Structured diagnostics. |
 | `format` | write | Apply the project formatter to files. |
+
+The Python sidecar orders diagnostics by severity (error, warning, info) before capping details.
 
 ### 6.7 `vcs` — history and undo
 

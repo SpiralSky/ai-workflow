@@ -249,14 +249,22 @@ test("save and refSymbol write named values; Saved: lists them; unchanged names 
 });
 
 test("invalid report reference: one repair turn counted against the cap", async () => {
-  const t = await setup([prog(`async (tools) => await tools.readFile({ q: "a.ts" })`), "see @nowhere", "see @s1.c1 instead"]);
+  const t = await setup([prog(`async (tools) => await tools.readFile({ q: "a.ts" })`), "see `@nowhere`", "see `@s1.c1` instead"]);
   const r = await t.run();
   assert.equal(r.turns, 3);
-  assert.match(r.report, /^see @s1\.c1 instead/);
+  assert.match(r.report, /^see `@s1\.c1` instead/);
   const repairReq = t.llm.requests[2].messages.at(-1);
   assert.equal(repairReq.role, "user");
   assert.match(repairReq.content, /@nowhere/);
   assert.match(repairReq.content, /Valid references/);
+});
+
+test("report validation preserves unbound Python decorators in prose", async () => {
+  const report = "The getter uses @property and the factory uses `@classmethod`.";
+  const t = await setup([report]);
+  const r = await t.run();
+  assert.equal(r.turns, 1);
+  assert.equal(r.report.split("\n")[0], report);
 });
 
 test("a tool request on the final report repair turn is surfaced as blocked", async () => {

@@ -11,7 +11,7 @@ import {
   padRegistry,
   parseFrameworkVariant,
 } from "@aiw/core";
-import type { SelectionStages } from "@aiw/core";
+import type { Registry, SelectionStages } from "@aiw/core";
 import { createDecisionsClient, createTypeSafeDecisionsClient } from "@aiw/llm";
 import type { DecisionsClient } from "@aiw/llm";
 import { catalog, toHostDecl } from "@aiw/tools";
@@ -78,7 +78,7 @@ export interface SelectionCheckResult {
 export interface SelectionCheckReport {
   /** Selection-report schema version. */
   format: 1;
-  /** SHA-256 of the sorted, unpadded tier-L tool declarations. */
+  /** SHA-256 of the sorted, unpadded tool declarations for the checked tier. */
   catalogHash: string;
   /** SHA-256 of the cases file bytes. */
   casesHash: string;
@@ -95,9 +95,8 @@ function sha256(value: string | Buffer): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-/** Computes the stable hash of the unpadded tier-L declarations. */
-export function tierLCatalogHash(root: string): string {
-  const registry = buildRegistry(catalog("L", { root }).map(toHostDecl), { warn: () => {} });
+/** Computes the stable hash of the unpadded declarations. */
+export function hashCatalog(registry: Registry): string {
   const declarations = registry.decls.map((decl) => ({ ...decl })).sort((a, b) => a.name.localeCompare(b.name));
   return sha256(JSON.stringify(declarations));
 }
@@ -127,6 +126,7 @@ export function selectionMisses(expected: string[], stages: SelectionStages): No
 /** Runs the offline selection suite and writes its provenance report. */
 export async function runSelectionCheck(opts: {
   root: string;
+  tools?: RunConfig["tier"];
   casesPath?: string;
   catalogs?: number[];
   rerank?: "none" | "classifier";
@@ -137,10 +137,14 @@ export async function runSelectionCheck(opts: {
   const root = opts.root;
   const casesPath = opts.casesPath ?? join(root, "experiments/selection/cases.json");
   const raw = readFileSync(casesPath);
-  const cases = JSON.parse(raw.toString("utf8")) as SelectionCase[];
-  const registry = buildRegistry(catalog("L", { root }).map(toHostDecl), { warn: () => {} });
+  const tools = opts.tools ?? "L";
+  const registry = buildRegistry(catalog(tools, { root }).map(toHostDecl), { warn: () => {} });
+  const allCases = JSON.parse(raw.toString("utf8")) as SelectionCase[];
+  const cases = tools === "S" && opts.casesPath === undefined
+    ? allCases.filter((item) => [...item.expected, ...(item.forbidden ?? [])].every((name) => registry.byName.has(name)))
+    : allCases;
   validateSelectionCases(cases, registry.byName);
-  const catalogSizes = opts.catalogs ?? [50, 200, 1000];
+  const catalogSizes = opts.catalogs ?? [...new Set([registry.decls.length, 50, 200, 1000])];
   const mode = opts.rerank ?? "none";
   const classifier = mode === "classifier" ? opts.classifier : undefined;
   if (mode === "classifier" && !classifier) {
@@ -167,7 +171,7 @@ export async function runSelectionCheck(opts: {
 
   const report: SelectionCheckReport = {
     format: 1,
-    catalogHash: tierLCatalogHash(root),
+    catalogHash: hashCatalog(registry),
     casesHash: sha256(raw),
     rerank: mode,
     ...(classifier ? { classifier } : {}),
@@ -211,7 +215,7 @@ export async function runSelectionCheck(opts: {
       judgeCostUsd: (meter?.snapshot().knownCostUsd ?? 0) - costBefore,
     });
   }
-  const reportName = opts.name ?? mode;
+  const reportName = opts.name ?? (tools === "S" ? `S-${mode}` : mode);
   const out = join(root, "experiments/reports/selection", `${reportName}.json`);
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, JSON.stringify(report, null, 2) + "\n");
@@ -243,27 +247,29 @@ function makeSelectionReporter(): Reporter {
 export function assertSelectionGate(opts: {
   report?: SelectionCheckReport;
   catalogHash: string;
+  tools?: RunConfig["tier"];
   casesHash: string;
   catalogSize: number;
   rerank: "none" | "classifier";
   classifier?: SelectionClassifierSettings;
 }): void {
   const report = opts.report;
-  if (!report) throw new Error(`Selection check required; run \`aiw selection check --rerank ${opts.rerank}\``);
+  const command = `aiw selection check --rerank ${opts.rerank}${opts.tools === "S" ? " --tools S" : ""}`;
+  if (!report) throw new Error(`Selection check required; run \`${command}\``);
   if (report.catalogHash !== opts.catalogHash) {
-    throw new Error(`Selection-check report has a stale catalog hash; run \`aiw selection check --rerank ${opts.rerank}\` again`);
+    throw new Error(`Selection-check report has a stale catalog hash; run \`${command}\` again`);
   }
   if (report.casesHash !== opts.casesHash) {
-    throw new Error(`Selection-check report has a stale cases hash; run \`aiw selection check --rerank ${opts.rerank}\` again`);
+    throw new Error(`Selection-check report has a stale cases hash; run \`${command}\` again`);
   }
   if (!report.results.some((row) => row.n === opts.catalogSize)) {
-    throw new Error(`Selection-check report does not cover requested catalog size ${opts.catalogSize}; run \`aiw selection check --rerank ${opts.rerank} --catalogs ${opts.catalogSize}\``);
+    throw new Error(`Selection-check report does not cover requested catalog size ${opts.catalogSize}; run \`${command} --catalog ${opts.catalogSize}\``);
   }
   if (report.rerank !== opts.rerank || JSON.stringify(report.classifier ?? null) !== JSON.stringify(opts.classifier ?? null)) {
-    throw new Error(`Selection-check mode or judge settings do not match; run \`aiw selection check --rerank ${opts.rerank}\` with matching settings`);
+    throw new Error(`Selection-check mode or judge settings do not match; run \`${command}\` with matching settings`);
   }
   if (!report.results.length || report.results.some((row) => !Number.isFinite(row.recall) || row.recall < 0.9)) {
-    throw new Error(`Selection-check recall is below 90%; fix selection metadata and run \`aiw selection check --rerank ${opts.rerank}\` again`);
+    throw new Error(`Selection-check recall is below 90%; fix selection metadata and run \`${command}\` again`);
   }
 }
 
@@ -271,7 +277,8 @@ export function assertSelectionGate(opts: {
 export function assertRunSelectionGate(opts: {
   kind: RunConfig["kind"];
   frameworks: string[];
-  catalogHash: string;
+  tools: RunConfig["tier"];
+  root?: string;
   reports: SelectionCheckReport[];
   /** Current case bytes hash; defaults to the shipped case file used by the CLI. */
   casesHash?: string;
@@ -289,14 +296,17 @@ export function assertRunSelectionGate(opts: {
     if (checkRerank === "classifier" && !classifier) {
       throw new Error("Classifier run settings are missing; cannot validate the selection-check report");
     }
-    const root = fileURLToPath(new URL("../../..", import.meta.url));
+    const root = opts.root ?? fileURLToPath(new URL("../../..", import.meta.url));
+    const tools = opts.tools;
+    const baseCatalog = catalog(tools, { root });
+    const catalogHash = hashCatalog(buildRegistry(baseCatalog.map(toHostDecl), { warn: () => {} }));
     const casesHash = opts.casesHash ?? sha256(readFileSync(join(root, "experiments/selection/cases.json")));
-    const catalogSize = parsed.variant.catalog ?? catalog("L", { root }).length;
+    const catalogSize = parsed.variant.catalog ?? baseCatalog.length;
     let firstError: unknown;
     let accepted = false;
     for (const report of opts.reports) {
       try {
-        assertSelectionGate({ report, catalogHash: opts.catalogHash, casesHash, catalogSize, rerank: checkRerank, ...(classifier ? { classifier } : {}) });
+        assertSelectionGate({ report, catalogHash, casesHash, catalogSize, tools, rerank: checkRerank, classifier });
         accepted = true;
         break;
       } catch (error) {
@@ -305,7 +315,7 @@ export function assertRunSelectionGate(opts: {
     }
     if (!accepted) {
       if (firstError) throw firstError;
-      assertSelectionGate({ catalogHash: opts.catalogHash, casesHash, catalogSize, rerank: checkRerank, ...(classifier ? { classifier } : {}) });
+      assertSelectionGate({ catalogHash, casesHash, catalogSize, tools, rerank: checkRerank, classifier });
     }
     if (variantRerank === "llm") needsLLMWarning = true;
   }

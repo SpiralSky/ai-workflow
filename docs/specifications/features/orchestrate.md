@@ -420,8 +420,9 @@ Selection can be checked without running a job, so it is checked before any paid
 - **Cases:** a fixed file of intents, each with the tools that are sufficient for it
   (`expected`) and, optionally, tools that must not be shortlisted. Intents are written in the
   planner's style and cover every tier-L tool group; they are not taken from the reported problems.
-- **Run:** each case goes through selection (§7.1–7.3) against the tier-L catalog, at
-  `catalog=N` for the §10.2 values of N, once with `rerank=none` and once with the default judge.
+- **Run:** each case goes through selection (§7.1–7.3) against the evaluation tier's catalog,
+  at its unpadded size and `catalog=N` for the §10.2 targets, once with `rerank=none` and once
+  with the default judge. The shipped tier-S check uses the cases whose tool references exist in S.
 - **Report:** recall (all `expected` tools shortlisted), shortlist size, hard negatives shortlisted,
   and the judge's cost per case.
 - **Gate:** an orchestrate run on the reported set does not start until this check has been run for
