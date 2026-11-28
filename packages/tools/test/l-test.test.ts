@@ -83,10 +83,54 @@ test("listTests: symbol filter keeps tests that reach it", { skip: skipReason },
   assert.ok(!r.tests.some((t: string) => t.startsWith("loose/")));
 });
 
+test("runTests: exact selector, errors first and full failure counts across output limits", async (t) => {
+  const sidecar = new Sidecar({ root });
+  const failure = {
+    id: "tests/test_calc.py#TestCalc.test_bad", kind: "failure", message: "assertion failed", location: null, excerpt: "traceback",
+  };
+  const error = {
+    ...failure, id: "tests/test_calc.py#TestCalc.test_err", kind: "error",
+    message: "x".repeat(2000), excerpt: "y".repeat(2000) + "exception tail",
+  };
+  const call = t.mock.method(sidecar, "call", async () => ({
+    passed: 4, skipped: 1, failed: [failure, error], truncated: "showing 2 of 210 failures; use target to narrow",
+    stdout: "discard raw output",
+  }));
+  const tool = catalog("L", { root, sidecar }).find((entry) => entry.name === "runTests")!;
+  const ctx = ctxOf(root);
+  const target = "./tests/test_calc.py#TestCalc.test_err";
+  const result = await tool.fn({ target, maxFailures: 1 }, ctx) as {
+    passed: number;
+    skipped: number;
+    failureCount: number;
+    failed: typeof failure[];
+    truncated: string;
+  };
+  assert.deepEqual(call.mock.calls[0]!.arguments, [
+    "runTests", { target: target.slice(2), failedOnly: undefined, timeoutMs: undefined }, ctx.signal,
+  ]);
+  assert.deepEqual([result.passed, result.skipped, result.failureCount, result.failed.length], [4, 1, 210, 1]);
+  const shown = result.failed[0]!;
+  assert.equal(shown.id, error.id);
+  assert.equal(shown.kind, "error");
+  assert.ok(shown.message.length <= 240 && shown.message.endsWith("…"));
+  assert.ok(shown.excerpt.length <= 500 && shown.excerpt.endsWith("exception tail"));
+  assert.match(result.truncated, /showing 1 of 210 failures \(runner supplied 2\)/);
+  assert.ok(!("stdout" in result));
+  assert.deepEqual(await tool.fn({ failedOnly: true, maxFailures: 0 }, ctx), {
+    passed: 4, skipped: 1, failureCount: 210, failed: [], truncated: "showing 0 of 210 failures (runner supplied 2); pass target to narrow",
+  });
+  await assert.rejects(tool.fn({ target: "tests/test_calc.py#" }, ctx), /invalid target/);
+  await assert.rejects(tool.fn({ target: "tests/test_calc.py##TestCalc" }, ctx), /invalid target/);
+  await assert.rejects(tool.fn({ maxFailures: 16 }, ctx), /maxFailures/);
+});
+
 test("runTests: structured failures, errors, skips; no raw log", { skip: skipReason }, async () => {
   const r = await run("runTests", { target: "tests/test_calc.py" });
   assert.equal(r.passed, 1);
   assert.equal(r.skipped, 1);
+  assert.equal(r.failureCount, 3);
+  assert.equal(r.failed[0].kind, "error");
   const by = Object.fromEntries(r.failed.map((f: any) => [f.id, f]));
   const bad = by["tests/test_calc.py#TestCalc.test_bad"];
   assert.equal(bad.kind, "failure");
@@ -133,14 +177,14 @@ test("runTests: failedOnly re-runs the previous failures", { skip: skipReason },
     const t = catalog("L", { root: w, sidecar: s2 }).find((x) => x.name === "runTests")!;
     const call = (a: object) => t.fn(a, ctxOf(w)) as Promise<any>;
     await assert.rejects(call({ failedOnly: true }), /no previous runTests/);
-    const first = await call({});
-    assert.deepEqual([first.passed, first.failed.map((f: any) => f.id)], [1, ["test_a.py#T.test_flag"]]);
+    const first = await call({ maxFailures: 0 });
+    assert.deepEqual([first.passed, first.failureCount, first.failed], [1, 1, []]);
     const again = await call({ failedOnly: true });
-    assert.deepEqual([again.passed, again.failed.length], [0, 1]);
+    assert.deepEqual([again.passed, again.failed.map((f: any) => f.id)], [0, ["test_a.py#T.test_flag"]]);
     (await import("node:fs")).writeFileSync(`${w}/ok`, "");
     const fixed = await call({ failedOnly: true });
     assert.deepEqual([fixed.passed, fixed.failed.length], [1, 0]);
-    assert.deepEqual(await call({ failedOnly: true }), { passed: 0, skipped: 0, failed: [] });
+    assert.deepEqual(await call({ failedOnly: true }), { passed: 0, skipped: 0, failureCount: 0, failed: [] });
   } finally { s2.close(); }
 });
 

@@ -11383,18 +11383,29 @@ function needSidecar(sc) {
 }
 
 // packages/tools/src/l/check/check.ts
+var DEFAULT_DIAGNOSTICS = 12;
+var MAX_DIAGNOSTICS = 40;
+var MESSAGE_LIMIT = 320;
+function severityRank(severity) {
+  if (severity === "error") return 0;
+  if (severity === "warning") return 1;
+  return 2;
+}
 function makeCheck(sc) {
   return {
     name: "check",
-    description: "Type check (pyright) and lint (ruff) a Python file or the whole workspace. Returns diagnostics with path, line, col, severity, code, message, source.",
-    parameters: objectSchema(
-      {
-        path: { type: "string", description: "File or directory (default: whole workspace)." },
-        kinds: { type: "array", items: { type: "string", enum: ["types", "lint"] }, description: "Checks to run (default both)." }
-      },
-      []
-    ),
-    returns: "{ diagnostics: { path: string; line: number; col: number; severity: string; code: string | null; message: string; source: string }[]; counts: Record<string, number>; truncated?: string }",
+    description: "Type check (pyright) and lint (ruff) a Python file, directory or workspace. Returns counts by severity and a compact selection of diagnostics, errors first.",
+    parameters: objectSchema({
+      path: { type: "string", description: "Workspace-relative Python file or directory (default: whole workspace)." },
+      kinds: { type: "array", items: { type: "string", enum: ["types", "lint"] }, description: "Checks to run (default both)." },
+      maxDiagnostics: {
+        type: "integer",
+        minimum: 0,
+        maximum: MAX_DIAGNOSTICS,
+        description: `Max diagnostic excerpts (default ${DEFAULT_DIAGNOSTICS}). Use 0 for counts only.`
+      }
+    }),
+    returns: "{ counts: Record<string, number>; diagnostics: { path: string; line: number; col: number; severity: string; code: string | null; message: string; source: string }[]; truncated?: string }",
     meta: {
       whenToUse: "Find type errors and lint problems after editing, or to see what is wrong in a file.",
       whenNotToUse: "Not for behaviour: it does not run code (use runTests).",
@@ -11406,12 +11417,23 @@ function makeCheck(sc) {
     },
     async fn(args, ctx) {
       const sidecar = needSidecar(sc);
+      const limit = args.maxDiagnostics ?? DEFAULT_DIAGNOSTICS;
+      if (!Number.isInteger(limit) || limit < 0 || limit > MAX_DIAGNOSTICS) {
+        throw new Error(`maxDiagnostics must be an integer from 0 to ${MAX_DIAGNOSTICS}`);
+      }
       const params = { kinds: args.kinds };
       if (args.path) params.path = relPath(ctx.root, resolveInRoot(ctx.root, args.path));
-      const res = await sidecar.call("check", params, ctx.signal);
-      const { kept, truncated } = cutList(res.diagnostics, 40, "pass path or kinds to narrow");
-      const hint = truncated ?? res.truncated;
-      return hint ? { ...res, diagnostics: kept, truncated: hint } : { ...res, diagnostics: kept };
+      const { diagnostics, counts } = await sidecar.call("check", params, ctx.signal);
+      const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+      const details = diagnostics.toSorted((a, b) => severityRank(a.severity) - severityRank(b.severity)).slice(0, limit).map((d2) => d2.message.length <= MESSAGE_LIMIT ? d2 : {
+        ...d2,
+        message: d2.message.slice(0, MESSAGE_LIMIT - 1) + "\u2026"
+      });
+      const { kept } = cutList(details, limit, "pass path or kinds to narrow");
+      const result = { counts, diagnostics: kept };
+      if (kept.length === total) return result;
+      const sidecarLimit = diagnostics.length < total ? ` (checker supplied ${diagnostics.length})` : "";
+      return { ...result, truncated: `showing ${kept.length} of ${total}${sidecarLimit}; pass path or kinds to narrow` };
     }
   };
 }
@@ -12759,16 +12781,26 @@ function makeRunSnippet(sc) {
 }
 
 // packages/tools/src/l/test/runTests.ts
+var DEFAULT_FAILURES = 8;
+var MAX_FAILURES = 15;
+var MESSAGE_LIMIT2 = 240;
+var EXCERPT_LIMIT = 500;
 function makeRunTests(sc) {
   return {
     name: "runTests",
-    description: "Run unittest tests: all, a file or directory, one test (path#Class.test_x), or the previous failures. Returns pass count and per failure id, message, location, short excerpt.",
+    description: "Run unittest tests: all, a file or directory, an exact class or method (path#Class.test_name), or the previous failures. Returns counts and bounded failure details, errors first.",
     parameters: objectSchema({
-      target: { type: "string", description: "File, directory or id path#Class[.test_x] (default: all)." },
-      failedOnly: { type: "boolean", description: "Re-run only the tests that failed or errored in the previous runTests call." },
-      timeoutMs: { type: "integer", description: "Kill the run after this many ms (default 120000, max 600000)." }
+      target: { type: "string", minLength: 1, description: "File, directory or exact path#Class[.test_name]. Omit for all tests." },
+      failedOnly: { type: "boolean", description: "Re-run all previous failures, including omitted details. Omit target." },
+      timeoutMs: { type: "integer", description: "Kill the run after this many ms (default 120000, max 600000)." },
+      maxFailures: {
+        type: "integer",
+        minimum: 0,
+        maximum: MAX_FAILURES,
+        description: `Max failure excerpts (default ${DEFAULT_FAILURES}). Use 0 for counts only.`
+      }
     }),
-    returns: '{ passed: number; skipped: number; failed: { id: string; kind: "failure" | "error"; message: string; location: { path: string; line: number } | null; excerpt: string }[]; truncated?: string }',
+    returns: '{ passed: number; skipped: number; failureCount: number; failed: { id: string; kind: "failure" | "error"; message: string; location: { path: string; line: number } | null; excerpt: string }[]; truncated?: string }',
     meta: {
       whenToUse: "The default way to run tests: after an edit, to see which tests fail and where, or to re-run just the failures.",
       whenNotToUse: "Not for arbitrary commands (use bash) or for trying a few lines of code (use runSnippet).",
@@ -12780,12 +12812,33 @@ function makeRunTests(sc) {
     },
     async fn(args, ctx) {
       const sidecar = needSidecar(sc);
+      const limit = args.maxFailures ?? DEFAULT_FAILURES;
+      if (!Number.isInteger(limit) || limit < 0 || limit > MAX_FAILURES) {
+        throw new Error(`maxFailures must be an integer from 0 to ${MAX_FAILURES}`);
+      }
       const params = { failedOnly: args.failedOnly, timeoutMs: args.timeoutMs };
-      if (args.target) params.target = normTarget(ctx.root, args.target);
-      const res = await sidecar.call("runTests", params, ctx.signal);
-      const { kept, truncated } = cutList(res.failed, 15, "run a single test (target) or failedOnly for the rest");
-      const hint = truncated ?? res.truncated;
-      return hint ? { ...res, failed: kept, truncated: hint } : { ...res, failed: kept };
+      if (args.target !== void 0) {
+        if (args.failedOnly) throw new Error("pass target or failedOnly, not both");
+        if (!/^[^#]+(?:#[^#.]+(?:\.[^#.]+)*)?$/.test(args.target)) {
+          throw new Error("invalid target: expected a path or path#Class[.test_name]");
+        }
+        params.target = normTarget(ctx.root, args.target);
+      }
+      const { passed, skipped, failed, truncated } = await sidecar.call("runTests", params, ctx.signal);
+      const hiddenTotal = truncated?.match(/^showing \d+ of (\d+) failures;/)?.[1];
+      const failureCount = hiddenTotal === void 0 ? failed.length : Number(hiddenTotal);
+      const details = failed.toSorted((a, b) => Number(b.kind === "error") - Number(a.kind === "error")).slice(0, limit).map((f) => ({
+        id: f.id,
+        kind: f.kind,
+        location: f.location,
+        message: f.message.length <= MESSAGE_LIMIT2 ? f.message : f.message.slice(0, MESSAGE_LIMIT2 - 1) + "\u2026",
+        excerpt: f.excerpt.length <= EXCERPT_LIMIT ? f.excerpt : "\u2026" + f.excerpt.slice(1 - EXCERPT_LIMIT)
+      }));
+      const { kept } = cutList(details, limit, "pass target to narrow");
+      const result = { passed, skipped, failureCount, failed: kept };
+      if (kept.length === failureCount && !truncated) return result;
+      const sidecarLimit = failed.length < failureCount ? ` (runner supplied ${failed.length})` : "";
+      return { ...result, truncated: `showing ${kept.length} of ${failureCount} failures${sidecarLimit}; pass target to narrow` };
     }
   };
 }
@@ -13291,60 +13344,114 @@ var grep = {
 };
 
 // packages/tools/src/s/readFile.ts
+import { createHash } from "node:crypto";
 import { readFile as fsRead } from "node:fs/promises";
 var READ_CAP_BYTES = 8e3;
+var TEXT_BUDGET_BYTES = READ_CAP_BYTES - 256;
+function validateRange(range, name) {
+  if (!Array.isArray(range) || range.length !== 2 || !Number.isSafeInteger(range[0]) || !Number.isSafeInteger(range[1]) || range[0] < 1 || range[1] < range[0]) {
+    throw new Error(`invalid ${name}: expected two positive integers in ascending order`);
+  }
+}
+function textBytes(text2) {
+  return Buffer.byteLength(JSON.stringify(text2)) - 2;
+}
+function sliceLine(line, [start, end], budget) {
+  let text2 = "";
+  let column = 0;
+  for (const char of line) {
+    column++;
+    if (column < start) continue;
+    if (column > end) break;
+    budget -= textBytes(char);
+    if (budget < 0) return { text: text2, nextColumn: column };
+    text2 += char;
+  }
+  if (start > Math.max(1, column)) throw new Error("chars starts past end of line");
+  return { text: text2 };
+}
 var readFile7 = {
   name: "readFile",
-  description: "Read a text file with line numbers. Optional 1-based inclusive line range; long output stops at a line boundary with a note.",
+  description: "Read numbered text within 8000 bytes, including hints and receipts. Get a hash with receipt: true. Pass it as expectedHash with the same slice to skip unchanged text.",
   parameters: objectSchema(
     {
       path: { type: "string", description: "File path, relative to the workspace root." },
       range: {
         type: "array",
-        items: { type: "integer" },
+        items: { type: "integer", minimum: 1 },
         minItems: 2,
         maxItems: 2,
-        description: "[start, end] line numbers, 1-based, inclusive."
-      }
+        description: "[start, end] lines, 1-based and inclusive. End clips to EOF."
+      },
+      chars: {
+        type: "array",
+        items: { type: "integer", minimum: 1 },
+        minItems: 2,
+        maxItems: 2,
+        description: "[start, end] Unicode code points, 1-based inclusive. Requires range: [n, n]."
+      },
+      receipt: { type: "boolean", description: "Return { text, hash } with SHA-256 of the text, including any hint." },
+      expectedHash: { type: "string", pattern: "^[0-9a-f]{64}$", description: "Hash from the same slice. On a match return { unchanged: true, hash }." }
     },
     ["path"]
   ),
-  returns: "string",
+  returns: "string | { text: string; hash: string } | { unchanged: true; hash: string }",
   meta: {
     whenToUse: "Look at the contents of a known file, or a line range of it, before editing or to understand code.",
     whenNotToUse: "Not for finding which file contains something (use grep) or listing files (use findFiles).",
-    examples: ["show lines 40-80 of src/app.py", "read the config file"],
+    examples: ["show lines 40-80 of src/app.py", "read the config file with a receipt"],
     category: "fs",
     effect: "read",
     requires: [],
     cost: 1
   },
   async fn(args, ctx) {
+    const { range, chars, expectedHash } = args;
+    if (range !== void 0) validateRange(range, "range");
+    if (chars !== void 0) {
+      validateRange(chars, "chars");
+      if (!range || range[0] !== range[1]) throw new Error("chars requires a single-line range");
+    }
+    if (expectedHash !== void 0 && !/^[0-9a-f]{64}$/.test(expectedHash)) {
+      throw new Error("expectedHash must be a lowercase SHA-256 digest");
+    }
     const abs = resolveInRoot(ctx.root, args.path);
-    const all = (await fsRead(abs, "utf8")).split("\n");
+    const all = (await fsRead(abs, { encoding: "utf8", signal: ctx.signal })).split("\n");
     if (all[all.length - 1] === "") all.pop();
     const total = all.length;
-    let start = 1, end = total;
-    if (args.range) {
-      [start, end] = args.range;
-      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) throw new Error(`invalid range: [${args.range}]`);
-      end = Math.min(end, total);
-      if (start > total) throw new Error(`range starts past end of file (${total} lines)`);
-    }
+    const start = range?.[0] ?? 1;
+    const end = Math.min(range?.[1] ?? total, total);
+    if (range && start > total) throw new Error(`range starts past end of file (${total} lines)`);
     const out = [];
     let bytes = 0;
-    let stoppedAt = 0;
     for (let n = start; n <= end; n++) {
-      const row = `${String(n).padStart(6)}	${all[n - 1]}`;
-      bytes += Buffer.byteLength(row) + 1;
-      if (bytes > READ_CAP_BYTES && out.length > 0) {
-        stoppedAt = n - 1;
+      const prefix = `${String(n).padStart(6)}	`;
+      const overhead = textBytes(prefix) + (out.length ? 2 : 0);
+      const remaining = TEXT_BUDGET_BYTES - bytes - overhead;
+      const line = all[n - 1];
+      const lineBytes = line.length <= remaining ? textBytes(line) : Infinity;
+      if (!chars && lineBytes <= remaining) {
+        out.push(prefix + line);
+        bytes += overhead + lineBytes;
+        continue;
+      }
+      if (out.length) {
+        out.push(`[truncated at line ${n - 1} of ${end}; pass range to read more]`);
         break;
       }
-      out.push(row);
+      const selection = chars ?? [1, line.length];
+      const { text: text3, nextColumn } = sliceLine(line, selection, remaining);
+      out.push(prefix + text3);
+      if (nextColumn !== void 0) {
+        const following = n < end ? `; then read from line ${n + 1}` : "";
+        out.push(`[truncated on line ${n}; pass range: [${n}, ${n}] and chars: [${nextColumn}, ${selection[1]}]${following}]`);
+      }
+      break;
     }
-    if (stoppedAt) out.push(`[truncated at line ${stoppedAt} of ${total}; pass range to read more]`);
-    return out.join("\n");
+    const text2 = out.join("\n");
+    if (!args.receipt && expectedHash === void 0) return text2;
+    const hash2 = createHash("sha256").update(text2).digest("hex");
+    return expectedHash === hash2 ? { unchanged: true, hash: hash2 } : { text: text2, hash: hash2 };
   }
 };
 
@@ -34936,7 +35043,7 @@ function createHostClassifierClient(server) {
 }
 
 // packages/server/src/server.ts
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 import { readFileSync as readFileSync4 } from "node:fs";
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/server/zod-compat.js
@@ -38415,7 +38522,7 @@ var NoopSink = class {
 };
 
 // packages/telemetry/src/blobs.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 function canonicalJSON(value) {
   return JSON.stringify(sortKeys(value));
 }
@@ -38430,7 +38537,7 @@ function sortKeys(v) {
   return v;
 }
 function sha256(text2) {
-  return createHash("sha256").update(text2).digest("hex");
+  return createHash2("sha256").update(text2).digest("hex");
 }
 
 // packages/telemetry/src/reporter.ts
@@ -39121,7 +39228,7 @@ var snippet12 = {
 var HOT_PATH_SEEDS = Object.freeze([snippet, snippet2, snippet3, snippet4, snippet5, snippet6, snippet7, snippet8, snippet9, snippet10, snippet11, snippet12]);
 
 // packages/core/src/orchestrate/executor.ts
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 
 // packages/core/src/refs/parse.ts
 var NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -39411,10 +39518,10 @@ function stateProxy(store, currentStep) {
 }
 
 // packages/core/src/refs/resolve.ts
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash3 } from "node:crypto";
 var INLINE_MAX_CHARS = 2e3;
 var RESOLVE_MAX_CHARS = 4e3;
-var sha1 = (s) => createHash2("sha1").update(s).digest("hex");
+var sha1 = (s) => createHash3("sha1").update(s).digest("hex");
 var tokensOf = (chars) => chars >= 4e3 ? `${(chars / 4e3).toFixed(1)}k tokens` : `${Math.ceil(chars / 4)} tokens`;
 var render = (v) => typeof v === "string" ? v : JSON.stringify(v, null, 2) ?? "undefined";
 var oneLine = (s, n = 60) => {
@@ -39754,7 +39861,7 @@ function branchToolDef() {
     }
   };
 }
-var sha12 = (s) => createHash3("sha1").update(s).digest("hex");
+var sha12 = (s) => createHash4("sha1").update(s).digest("hex");
 var errText = (e) => e instanceof Error ? e.message : String(e);
 function outcomeOf(result, error62) {
   if (error62 !== void 0) return { ok: false, error: error62 };
@@ -40088,7 +40195,7 @@ import { isAbsolute as isAbsolute2, relative as relative2, resolve as resolvePat
 
 // packages/core/src/orchestrate/changes.ts
 import { execFile } from "node:child_process";
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 import { lstat, readdir as readdir2, readFile as readFile10 } from "node:fs/promises";
 import { join as join7 } from "node:path";
 import { promisify } from "node:util";
@@ -40163,7 +40270,7 @@ async function gitFiles(root2) {
   return { files: [...new Set(listed.split("\0").filter(Boolean))], dirty };
 }
 async function hashFile(path) {
-  return createHash4("sha1").update(await readFile10(path)).digest("hex");
+  return createHash5("sha1").update(await readFile10(path)).digest("hex");
 }
 async function snapshotWorkspace(root2, prev) {
   const viaGit = await gitFiles(root2);
@@ -40660,7 +40767,7 @@ async function startServer(opts) {
   );
   const actualRuntime = opts.runtime ?? quickJSRuntime;
   const engine = actualRuntime === isolatedVMRuntime ? "isolated-vm" : actualRuntime === quickJSRuntime ? "quickjs" : "custom-unattested";
-  const digest = (value) => createHash5("sha256").update(value).digest("hex");
+  const digest = (value) => createHash6("sha256").update(value).digest("hex");
   const prompts = Object.fromEntries(["base", "branch-only", "branch-tool", "do-tool", "executor", "orchestrate", "rerank", "resolve-tool"].map((name) => [name, digest(loadPrompt(name))]));
   prompts[HOT_PATH_PROMPT_KEY] = hotPathCatalogFingerprint();
   const entryHash = process.argv[1] ? digest(readFileSync4(process.argv[1])) : null;

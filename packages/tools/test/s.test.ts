@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { bash, edit, findFiles, grep, readFile, toolEnv, writeFile, type ToolCtx } from "../src/index.ts";
+import { READ_CAP_BYTES } from "../src/s/readFile.ts";
 import { filesJS, filesRg, grepJS, grepRg, hasRg } from "../src/search.ts";
 
 let root: string;
@@ -65,11 +67,57 @@ test("readFile: numbering, range, truncation", async () => {
   assert.equal(out, "     2\t    return 1\n     3\t");
   writeFileSync(join(root, "long.txt"), Array.from({ length: 3000 }, (_, i) => `line ${i + 1}`).join("\n") + "\n");
   const t = (await readFile.fn({ path: "long.txt" }, ctx())) as string;
-  assert.ok(Buffer.byteLength(t) < 8300);
+  assert.ok(Buffer.byteLength(t) <= READ_CAP_BYTES);
   assert.match(t, /\[truncated at line \d+ of 3000; pass range to read more\]$/);
   const part = (await readFile.fn({ path: "long.txt", range: [2990, 5000] }, ctx())) as string;
   assert.ok(part.endsWith("line 3000") && !part.includes("truncated"));
   await assert.rejects(readFile.fn({ path: "src/a.py", range: [9, 3] }, ctx()), /invalid range/);
+});
+
+test("readFile: receipt suppresses unchanged slices and resends changed ones", async () => {
+  const path = "receipt.txt";
+  const range = [2, 2];
+  writeFileSync(join(root, path), "first\nsecond\nthird\n");
+  const before = await readFile.fn({ path, range, receipt: true }, ctx()) as { text: string; hash: string };
+  assert.equal(before.text, "     2\tsecond");
+  assert.equal(before.hash, createHash("sha256").update(before.text).digest("hex"));
+
+  writeFileSync(join(root, path), "changed outside range\nsecond\nthird\n");
+  const expectedHash = before.hash;
+  assert.deepEqual(await readFile.fn({ path, range, expectedHash }, ctx()), { unchanged: true, hash: expectedHash });
+  assert.deepEqual(await readFile.fn({ path, range: [3, 3], expectedHash }, ctx()), {
+    text: "     3\tthird",
+    hash: createHash("sha256").update("     3\tthird").digest("hex"),
+  });
+
+  writeFileSync(join(root, path), "first\nupdated\nthird\n");
+  const after = await readFile.fn({ path, range, expectedHash }, ctx()) as { text: string; hash: string };
+  assert.equal(after.text, "     2\tupdated");
+  assert.notEqual(after.hash, before.hash);
+  await assert.rejects(readFile.fn({ path, expectedHash: "invalid" }, ctx()), /SHA-256/);
+});
+
+test("readFile: oversized first line stays within the serialized cap and can be resumed", async () => {
+  const path = "wide.txt";
+  const line = '😀"\t\u0000'.repeat(4000);
+  writeFileSync(join(root, path), line + "\nnext line\n");
+  const first = await readFile.fn({ path, receipt: true }, ctx()) as { text: string; hash: string };
+  assert.ok(Buffer.byteLength(JSON.stringify(first)) <= READ_CAP_BYTES);
+  const [row, hint] = first.text.split("\n");
+  const shown = row!.slice(row!.indexOf("\t") + 1);
+  const from = Array.from(shown).length + 1;
+  assert.ok(from > 1);
+  assert.ok(hint!.includes(`chars: [${from},`));
+  assert.equal(shown, Array.from(line).slice(0, from - 1).join(""));
+  const resumed = await readFile.fn({ path, range: [1, 1], chars: [from, from + 3] }, ctx());
+  assert.equal(resumed, "     1\t" + Array.from(line).slice(from - 1, from + 3).join(""));
+  assert.equal(await readFile.fn({ path, range: [2, 2], chars: [6, 100] }, ctx()), "     2\tline");
+  assert.deepEqual(await readFile.fn({ path, expectedHash: first.hash }, ctx()), { unchanged: true, hash: first.hash });
+  await assert.rejects(readFile.fn({ path, chars: [1, 3] }, ctx()), /single-line range/);
+  await assert.rejects(readFile.fn({ path, range: [1, 2], chars: [1, 3] }, ctx()), /single-line range/);
+  await assert.rejects(readFile.fn({ path, range: [2, 2], chars: [100, 101] }, ctx()), /past end of line/);
+  await assert.rejects(readFile.fn({ path, range: [1, 1], chars: [1, 2, 3] }, ctx()), /invalid chars/);
+  await assert.rejects(readFile.fn({ path, range: [3, 4] }, ctx()), /past end of file/);
 });
 
 test("bash: output, exit code, cwd", async () => {

@@ -25,6 +25,34 @@ test("check tools throw `no sidecar` without a sidecar", async () => {
   await assert.rejects(bare.find((t) => t.name === "format")!.fn({}, ctxOf(root)), /no sidecar/);
 });
 
+test("check: forwards scope, puts errors first and keeps total counts when clipping", async (t) => {
+  const sidecar = new Sidecar({ root });
+  const warning = {
+    path: "pkg/bad.py", line: 1, col: 8, severity: "warning", code: "F401", message: "unused import", source: "ruff",
+  };
+  const error = {
+    ...warning, line: 5, severity: "error", code: "reportReturnType", message: "🧪".repeat(2000), source: "pyright",
+  };
+  const counts = { warning: 500, error: 1 };
+  const call = t.mock.method(sidecar, "call", async () => ({ diagnostics: [warning, error], counts }));
+  const check = catalog("L", { root, sidecar }).find((tool) => tool.name === "check")!;
+  const ctx = ctxOf(root);
+  const result = await check.fn({ path: "./pkg/bad.py", kinds: ["types", "lint"], maxDiagnostics: 1 }, ctx) as {
+    counts: typeof counts;
+    diagnostics: typeof warning[];
+    truncated: string;
+  };
+  assert.deepEqual(call.mock.calls[0]!.arguments, ["check", { path: "pkg/bad.py", kinds: ["types", "lint"] }, ctx.signal]);
+  assert.deepEqual(result.counts, counts);
+  assert.deepEqual(result.diagnostics.map((d) => [d.path, d.line, d.severity]), [["pkg/bad.py", 5, "error"]]);
+  assert.ok(result.diagnostics[0]!.message.endsWith("…"));
+  assert.ok(result.diagnostics[0]!.message.length <= 320);
+  assert.match(result.truncated, /showing 1 of 501 \(checker supplied 2\)/);
+  const summary = await check.fn({ path: "./pkg", maxDiagnostics: 0 }, ctx);
+  assert.deepEqual(summary, { counts, diagnostics: [], truncated: "showing 0 of 501 (checker supplied 2); pass path or kinds to narrow" });
+  await assert.rejects(check.fn({ maxDiagnostics: -1 }, ctx), /maxDiagnostics/);
+});
+
 test("check: types and lint diagnostics, structured", { skip: skipReason }, async () => {
   const r = await run("check", { path: "pkg/bad.py" });
   const types = r.diagnostics.find((d: any) => d.source === "pyright");
