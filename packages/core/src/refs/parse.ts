@@ -25,6 +25,13 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RESERVED = /^s\d+$/;
 const TOKEN_CHAR = /[^\s`'"<>]/;
 const WORD_START = /[\s(\[{"'`<,;:]/;
+// A closing fence has at least as many backticks as the opener; an unclosed fence runs to EOF.
+const FENCED_CODE = /^ {0,3}(`{3,})[^`\r\n]*(?:\r?\n|$)[\s\S]*?(?:^ {0,3}\1`*[ \t]*\r?$|(?![\s\S]))/gm;
+// Inline spans use matching runs of backticks, including runs longer than one character.
+const INLINE_CODE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g;
+// A bare Python decorator stack immediately precedes a definition at the same indentation.
+const PYTHON_DECORATOR_LINES = /^(?=([ \t]*)@)(?:\1@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\([^\r\n]*\))?[ \t]*(?:#[^\r\n]*)?\r?\n)+(?=^\1(?:async[ \t]+def|def|class)[ \t]+[A-Za-z_]\w*[ \t]*[(:\[])/gm;
+const COMMON_DECORATORS = new Set(["property", "staticmethod", "classmethod", "dataclass"]);
 
 /** True when `name` is a legal named-value name (not reserved for steps). */
 export function isValidName(name: string): boolean {
@@ -52,29 +59,46 @@ function classify(body: string): RefBody {
   return { kind: "malformed", reason: "not a step, call, name or path (a root file is written @./name)" };
 }
 
+/** Masks code without moving token offsets. Inline spans cannot cross a fenced block. */
+function maskLiteralCode(text: string): string {
+  const blank = (code: string) => code.replace(/[^\r\n]/g, " ");
+  const prose = (part: string) => part.replace(INLINE_CODE, blank).replace(PYTHON_DECORATOR_LINES, blank);
+  let masked = "";
+  let start = 0;
+  for (const fence of text.matchAll(FENCED_CODE)) {
+    masked += prose(text.slice(start, fence.index)) + blank(fence[0]);
+    start = fence.index + fence[0].length;
+  }
+  return masked + prose(text.slice(start));
+}
+
 /**
  * Finds the references in `text` (references §4). `@` starts a reference only at the start of a
  * word (start of text or after whitespace or one of `([{"'` + backtick + `<,;:`), so `a@b.com` is plain text;
  * `@@` is a literal `@`. A token runs to whitespace, a quote, a backtick or `<>`; trailing
  * `.,;:)!?]}` is not part of it. A bare `@` is ignored; an unrecognisable token is returned
- * with kind `malformed`.
+ * with kind `malformed`. Markdown code and Python decorator lines before a definition are literal.
  * @param text - an instruction or report
+ * @param knownNames - when provided, unbound common Python decorators mentioned in prose are literal
  * @returns tokens in text order
  */
-export function extractRefs(text: string): RefToken[] {
+export function extractRefs(text: string, knownNames?: readonly string[]): RefToken[] {
   const out: RefToken[] = [];
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] !== "@") continue;
+  const masked = maskLiteralCode(text);
+  for (let i = masked.indexOf("@"); i !== -1; i = masked.indexOf("@", i + 1)) {
     if (text[i + 1] === "@") {
       i++; // literal @
       continue;
     }
     if (i > 0 && !WORD_START.test(text[i - 1]!)) continue;
     let j = i + 1;
-    while (j < text.length && TOKEN_CHAR.test(text[j]!)) j++;
+    while (j < masked.length && TOKEN_CHAR.test(masked[j]!)) j++;
     const raw = text.slice(i, j).replace(/[.,;:)!?\]}]+$/, "");
     if (raw.length <= 1) continue;
-    out.push({ raw, start: i, end: i + raw.length, ...classify(raw.slice(1)) } as RefToken);
+    const body = raw.slice(1);
+    const name = body.split("(", 1)[0]!;
+    const literalDecorator = knownNames && COMMON_DECORATORS.has(name) && (body !== name || !knownNames.includes(name));
+    if (!literalDecorator) out.push({ raw, start: i, end: i + raw.length, ...classify(body) } as RefToken);
     i += raw.length - 1;
   }
   return out;

@@ -100,17 +100,33 @@ test("do selects with BM25 when no override", async () => {
   assert.match(first, /readFile\(/);
 });
 
-test("invalid reference and unknown tools are isError before any executor turn", async () => {
+test("invalid do inputs return actionable validation errors before any executor turn", async () => {
   const t = await setup(readOnly);
-  const bad = await t.tool("do").handle({ instruction: "use @s9 and @nothing" }, t.call());
-  assert.equal(bad.isError, true);
-  assert.match(bad.text, /Invalid reference/);
-  assert.match(bad.text, /Valid references:/);
-  const unk = await t.tool("do").handle({ instruction: "x", tools: ["readFile", "nope"] }, t.call());
-  assert.equal(unk.isError, true);
-  assert.match(unk.text, /nope/);
+  const cases = [
+    { args: {}, message: /instruction.*non-empty string/ },
+    { args: { instruction: "x", other: true }, message: /Unknown arguments: other/ },
+    { args: { instruction: "x", tools: "readFile" }, message: /tools.*array/ },
+    { args: { instruction: "x", tools: ["readFile", "nope"] }, message: /Unknown tools: nope/ },
+    { args: { instruction: "use @s9 and @nothing" }, message: /Invalid references:[\s\S]*@nothing[\s\S]*Valid references:/ },
+  ];
+  for (const { args, message } of cases) {
+    const result = await t.tool("do").handle(args, t.call());
+    assert.equal(result.isError, true);
+    assert.match(result.text, /^do validation failed:\n/);
+    assert.match(result.text, message);
+  }
   assert.equal(t.llm.requests.length, 0);
   assert.equal(t.fw.task!.store.stepCount, 0, "no step id used");
+});
+
+test("do passes literal decorators and escaped at signs through to the executor", async () => {
+  const t = await setup(() => "Done");
+  const instruction = "Use @property and `@staticmethod`, or @@custom.\n```python\n@classmethod\n```";
+  const result = await t.tool("do").handle({ instruction, tools: ["readFile"] }, t.call());
+  assert.equal(result.isError, false, result.text);
+  assert.equal(t.llm.requests.length, 1);
+  assert.ok(t.llm.requests[0].messages[0].content.startsWith(instruction.replace("@@custom", "@custom") + "\n\n"));
+  assert.equal(t.fw.task!.store.step(1).instruction, instruction);
 });
 
 test("planner resolve: errors, grep, lines, 4000 char cap", async () => {

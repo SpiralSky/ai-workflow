@@ -34,6 +34,8 @@ export interface PlannerToolsInput {
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const fail = (text: string): FrameworkResult => ({ text, isError: true });
+// The runner recognizes this prefix in MCP error text before marking costs incomplete.
+const rejectDo = (text: string): FrameworkResult => fail(`do validation failed:\n${text}`);
 
 /**
  * Builds the planner's `do` tool following the lifecycle of orchestrate-engine §3: validate
@@ -59,17 +61,19 @@ export function doTool(input: PlannerToolsInput): FrameworkTool {
     async handle(args: Record<string, unknown>, call: FrameworkCall): Promise<FrameworkResult> {
       call.signal?.throwIfAborted();
       const instruction = args.instruction;
-      if (typeof instruction !== "string" || !instruction.trim()) return fail("do: `instruction` must be a non-empty string");
+      if (typeof instruction !== "string" || !instruction.trim()) return rejectDo("`instruction` must be a non-empty string.");
+      const extra = Object.keys(args).filter((key) => key !== "instruction" && key !== "tools");
+      if (extra.length) return rejectDo(`Unknown arguments: ${extra.join(", ")}. Use only \`instruction\` and optional \`tools\`.`);
       let override: string[] | undefined;
       if (args.tools !== undefined) {
-        if (!Array.isArray(args.tools) || args.tools.some((t) => typeof t !== "string")) return fail("do: `tools` must be an array of tool names");
+        if (!Array.isArray(args.tools) || args.tools.some((t) => typeof t !== "string")) return rejectDo("`tools` must be an array of tool names.");
         override = args.tools as string[];
         const unknown = override.filter((n) => registry.byName.get(n)?.routing !== "routed");
-        if (unknown.length) return fail(`do: unknown tools: ${unknown.join(", ")}. Use names from the tool list, or omit \`tools\` to select automatically.`);
+        if (unknown.length) return rejectDo(`Unknown tools: ${unknown.join(", ")}. Use names from the tool list, or omit \`tools\` to select automatically.`);
       }
       // 1. validate references: no step id is used on failure
-      const issues = await validateRefs(extractRefs(instruction), task.store, { pathExists: input.pathExists });
-      if (issues.length) return fail(formatRefIssues(issues, task.store));
+      const issues = await validateRefs(extractRefs(instruction, task.store.names()), task.store, { pathExists: input.pathExists });
+      if (issues.length) return rejectDo(`${formatRefIssues(issues, task.store)} Use @@ for a literal @ in prose.`);
 
       // 2. allocate the step
       const step = task.startStep({ instruction, executor: input.model });

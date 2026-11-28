@@ -34,12 +34,43 @@ test("grammar: all forms", () => {
 
 test("grammar: literal @, emails, offsets, malformed", () => {
   assert.deepEqual(kinds("mail a@b.com and @@s2 here"), []);
-  assert.deepEqual(kinds("(`@s1`)"), ["step:@s1"]);
+  assert.deepEqual(kinds("(`@s1`)"), []);
   const t = extractRefs("x @s5!")[0]!;
   assert.equal(t.start, 2);
   assert.equal(t.end, 5);
   assert.deepEqual(kinds("@Makefile#x @s1@s2 @src/a.py#"), ["malformed:@Makefile#x", "malformed:@s1@s2", "malformed:@src/a.py#"]);
   assert.deepEqual(kinds("lone @ sign"), []);
+});
+
+test("Markdown code shields references and preserves the offsets of prose references", () => {
+  const text = [
+    "Use ``the `@property` decorator and @s9`` with @s1.",
+    "  ````python",
+    "@property",
+    "```",
+    "# @other",
+    "  `````",
+    "Then use @s2. A stray ` need not hide @missing.",
+    "```",
+    "@unclosed",
+  ].join("\n");
+  const tokens = extractRefs(text);
+  assert.deepEqual(tokens.map((t) => t.raw), ["@s1", "@s2", "@missing"]);
+  for (const token of tokens) assert.equal(text.slice(token.start, token.end), token.raw);
+});
+
+test("Python decorator syntax is literal and prose still recognizes bound names and typos", async () => {
+  const store = fixture();
+  store.setNamed("property", "saved property", 1);
+  const text = [
+    "  @registry.decorate(key='@notARef')",
+    "  @property",
+    "  async def method(self):",
+    "Mention @property, @staticmethod, @classmethod, and @dataclass(frozen=True), then use @typo.",
+  ].join("\n");
+  const tokens = extractRefs(text, store.names());
+  assert.deepEqual(tokens.map((t) => t.raw), ["@property", "@typo"]);
+  assert.deepEqual((await validateRefs(tokens, store)).map((issue) => issue.token.raw), ["@typo"]);
 });
 
 test("validation lists valid references", async () => {
@@ -113,6 +144,18 @@ test("inline vs handle rendering, nested refs as handles", async () => {
   store.finishStep(s3, { report: "see @s1.c2 and @missing" });
   const r2 = await renderReferences(ctx, "@s3");
   assert.deepEqual(r2.records.map((x) => [x.ref, x.mode, !!x.nested]), [["@s3", "inline", false], ["@s1.c2", "handle", true]]);
+});
+
+test("rendering unescapes the instruction while keeping literal code and resolved content intact", async () => {
+  const store = fixture();
+  store.setNamed("property", "saved @@ content", 1);
+  const ctx = { store, reader: reader({}) };
+  const instruction = "Use @@custom, `@property`, and @property.\n```py\n@property\n```";
+  const rendered = await renderReferences(ctx, instruction);
+  assert.ok(rendered.text.startsWith(instruction.replace("@@custom", "@custom") + "\n\n"));
+  assert.deepEqual(rendered.records.map((record) => record.ref), ["@property"]);
+  assert.match(rendered.text, /saved @@ content/);
+  assert.equal((await resolveRef(ctx, { ref: "@property" })).text, "saved @@ content");
 });
 
 test("named summaries and live handle", async () => {

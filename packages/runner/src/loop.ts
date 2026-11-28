@@ -7,8 +7,10 @@ import { wrapLLM } from "@aiw/telemetry";
 import { LLMError } from "@aiw/llm";
 import type { LLMClient } from "@aiw/telemetry";
 import type { Reporter } from "@aiw/telemetry";
-import type { MCPSession } from "./mcp.ts";
+import type { MCPCallResult, MCPSession } from "./mcp.ts";
 import { callTool } from "./mcp.ts";
+
+const DO_VALIDATION_PREFIX = "do validation failed:\n";
 
 /** Metrics produced by the model loop. */
 export interface LoopMetrics {
@@ -98,11 +100,15 @@ async function dispatchToolCalls(
 
   async function dispatch(call: { id: string; function: { name: string; arguments: string } }) {
     signal?.throwIfAborted();
-    let args: Record<string, unknown>;
+    const isDo = framework.split("[")[0] === "orchestrate" && call.function.name === "do";
+    let args: Record<string, unknown> = {};
+    let invalidDoArguments = false;
     try {
-      args = JSON.parse(call.function.arguments);
+      const parsed: unknown = JSON.parse(call.function.arguments);
+      invalidDoArguments = isDo && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed));
+      if (!invalidDoArguments) args = parsed as Record<string, unknown>;
     } catch {
-      args = {};
+      invalidDoArguments = isDo;
     }
 
     const eventId = reporter.newId();
@@ -110,12 +116,14 @@ async function dispatchToolCalls(
 
     const startTs = Date.now();
     const meta = { "aiw/parent": eventId, "aiw/harnessId": call.id };
-    let result: import("./mcp.ts").MCPCallResult;
+    let result: MCPCallResult;
     let ok = true;
     let errorMsg: string | undefined;
 
     try {
-      result = await callTool(session, call.function.name, args, meta, signal);
+      result = invalidDoArguments
+        ? { content: [{ type: "text", text: DO_VALIDATION_PREFIX + "Provide a JSON object with a non-empty `instruction` string and optional `tools` array." }], isError: true }
+        : await callTool(session, call.function.name, args, meta, signal);
     } catch (e) {
       ok = false;
       errorMsg = e instanceof Error ? e.message : String(e);
@@ -126,8 +134,10 @@ async function dispatchToolCalls(
       infraError ??= errorMsg ?? result.infraError ?? "MCP request failed";
       onInfraError?.();
     }
-    // Only `do` can hide nested model work; ordinary catalog/tool errors are not charges.
-    if (framework.split("[")[0] === "orchestrate" && call.function.name === "do" && (!ok || result.isError || result.infraError)) {
+    const text = result.content.map((c) => c.text).join("\n");
+    // MCP forwards planner-tools' validation errors as text. Only these rejections precede all nested inference.
+    const validationRejected = isDo && ok && result.isError && result.content.length === 1 && text.startsWith(DO_VALIDATION_PREFIX);
+    if (isDo && (!ok || result.infraError || (result.isError && !validationRejected))) {
       costIncomplete = true;
       onInfraError?.();
     }
@@ -136,15 +146,14 @@ async function dispatchToolCalls(
       id: eventId,
       name: call.function.name,
       args,
-      ok,
-      error: errorMsg,
+      ok: ok && !validationRejected,
+      error: validationRejected ? text : errorMsg,
       durationMs,
       startTs,
       resultBytes: JSON.stringify(result.content).length,
       harnessId: call.id,
     });
 
-    const text = result.content.map((c) => c.text).join("\n");
     messages.push({
       role: "tool",
       tool_call_id: call.id,
