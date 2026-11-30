@@ -348,11 +348,18 @@ const raceTool = (name: string, signal?: AbortSignal) => {
 };
 
 test("traceCalls: args, return, exception, threads, order; class traces __init__", { skip: skipReason }, async () => {
+  // Barrier: both worker threads must be alive while incr runs. A thread's
+  // ident is reused after it exits, so without it the two incr calls can
+  // record the same thread id when the second thread starts late.
   const code = [
     "import threading",
     "from app.counter import Counter",
     "c = Counter(5)",
-    "ts = [threading.Thread(target=c.incr, args=(i,), name='w%d' % i) for i in (1, 2)]",
+    "bar = threading.Barrier(2)",
+    "def run(i):",
+    "    bar.wait()",
+    "    c.incr(i)",
+    "ts = [threading.Thread(target=run, args=(i,), name='w%d' % i) for i in (1, 2)]",
     "[t.start() for t in ts]",
     "[t.join() for t in ts]",
     "try:",
